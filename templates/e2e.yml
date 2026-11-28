@@ -1,0 +1,101 @@
+# doc/ci-templates/e2e.yml
+# 模板版本: v1.2.0 (2026-11-29)
+# 变更:
+#   v1.2.0 截图桶固定为 test-shots，键规则改 e2e/<PROJ>/<sha12>/（与 .41 对齐）；取消 MINIO_BUCKET 输入
+#   v1.1.0 移除 NODE_VERSION 参数（Node 由 runner 预装提供，见 README §4）
+# 用法: 复制到目标仓库 .github/workflows/e2e.yml，组内 uses: ./.github/workflows/e2e.yml；runs-on 需带 e2e 标签
+name: e2e
+
+env:
+  # 截图桶固定，必须与 .41 的读取路径一致
+  SHOT_BUCKET: test-shots
+
+on:
+  workflow_call:
+    inputs:
+      PROJ:
+        description: 项目标识，桶内键为 e2e/<PROJ>/<sha12>/
+        required: true
+        type: string
+      E2E_CMD:
+        description: E2E 执行命令（在 BUILD_ROOT 下执行）
+        required: false
+        type: string
+        default: pnpm e2e
+      BUILD_ROOT:
+        description: 工程根目录（相对仓库根）
+        required: false
+        type: string
+        default: .
+      RUNNER_LABELS:
+        description: runner 标签 JSON 数组（E2E 机器需含 e2e）
+        required: false
+        type: string
+        default: '["self-hosted","linux","x64","e2e"]'
+    secrets:
+      E2E_BASE_URL:
+        required: true
+      MINIO_HOST:
+        required: true
+      E2E_MINIO_AK:
+        required: true
+      E2E_MINIO_SK:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ${{ fromJSON(inputs.RUNNER_LABELS) }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装依赖
+        working-directory: ${{ inputs.BUILD_ROOT }}
+        run: pnpm install --frozen-lockfile
+
+      - name: 记录 sha12
+        id: p
+        shell: bash
+        run: echo "sha12=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+
+      - name: 执行 E2E（经 ci-gate 双槽限制）
+        shell: bash
+        env:
+          PROJ: ${{ inputs.PROJ }}
+          BUILD_ROOT: ${{ inputs.BUILD_ROOT }}
+          E2E_BASE_URL: ${{ secrets.E2E_BASE_URL }}
+          E2E_CMD: ${{ inputs.E2E_CMD }}
+          SHA12: ${{ steps.p.outputs.sha12 }}
+        run: |
+          set -euo pipefail
+          export E2E_SHOT_DIR="$GITHUB_WORKSPACE/test-shots/e2e/${PROJ}/${SHA12}"
+          mkdir -p "$E2E_SHOT_DIR"
+          cd "$BUILD_ROOT"
+          ci-gate bash -c "$E2E_CMD"
+
+      - name: 截图上传到 MinIO（E2E 账号 → bucket test-shots）
+        if: always()
+        shell: bash
+        env:
+          MC_HOST_E2E: "http://${{ secrets.E2E_MINIO_AK }}:${{ secrets.E2E_MINIO_SK }}@${{ secrets.MINIO_HOST }}"
+          PROJ: ${{ inputs.PROJ }}
+          SHA12: ${{ steps.p.outputs.sha12 }}
+        run: |
+          set -euo pipefail
+          src="test-shots/e2e/${PROJ}/${SHA12}"
+          [ -d "$src" ] || { echo "无截图目录: $src"; exit 0; }
+          mc alias set e2e "$MC_HOST_E2E" >/dev/null
+          mc mb -p "e2e/${SHOT_BUCKET}" >/dev/null 2>&1 || true
+          # 键规则：e2e/<PROJ>/<sha12>/（桶名已表达用途，键内不再重复 test-shots/）
+          mc cp --recursive "$src/" "e2e/${SHOT_BUCKET}/e2e/${PROJ}/${SHA12}/"
+
+      - name: 截图留存为 action artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.PROJ }}-e2e-shots-${{ steps.p.outputs.sha12 }}
+          path: test-shots/e2e/${{ inputs.PROJ }}/
+          retention-days: 7

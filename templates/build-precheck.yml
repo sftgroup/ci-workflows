@@ -1,0 +1,308 @@
+# doc/ci-templates/build-precheck.yml
+# 模板版本: v1.3.0 (2026-11-29)
+# 变更:
+#   v1.3.0 构建改到 .76 共享构建机（rsync → heavy-build 双槽 → 远程打包拉回）；heavy-build 退出码 75 视为可重试（2 次/120s）；
+#          precheck 不再全量装依赖（vite 用内置静态服务器；next 只装 --prod）；NODE_VERSION 保持删除（Node 由 .76 决定，当前 22.20.0）
+#   v1.2.0 修正 MinIO 桶/键（与 .41 stagingctl 对齐）；新增 BUILD_CMD；三个 job 固定桶名，取消 MINIO_BUCKET 输入
+#   v1.1.0 移除 NODE_VERSION 参数（Node 由 runner 预装提供）
+# 用法: 复制到目标仓库 .github/workflows/build-precheck.yml，组内 uses: ./.github/workflows/build-precheck.yml（版本由平台同步，见 README §1）
+# 前端两套形态由 FRAMEWORK 区分: next -> 产物 .next；vite -> 产物 dist
+name: build-precheck
+
+env:
+  # 三个桶固定，必须与 .41 stagingctl 的读取路径一致
+  BUILD_BUCKET: build-cache
+  PRECHECK_BUCKET: precheck
+  # 共享构建机（方案 B：runner 只做调度，不编译）
+  BUILD_HOST: steven@192.168.1.76
+  BUILD_DIR: /srv/build
+
+on:
+  workflow_call:
+    inputs:
+      PROJ:
+        description: 项目标识，远程构建目录 /srv/build/<PROJ>/，桶内键 <PROJ>/fe-<sha12>.tgz
+        required: true
+        type: string
+      FRAMEWORK:
+        description: 前端形态，next 或 vite
+        required: true
+        type: string
+      BUILD_ROOT:
+        description: 前端工程根目录（相对仓库根，precheck 解包/起服用）
+        required: false
+        type: string
+        default: .
+      BUILD_CMD:
+        description: 远程构建命令（在 .76 的 /srv/build/<PROJ> 下执行）；monorepo 用 pnpm --filter <pkg> build
+        required: false
+        type: string
+        default: pnpm build
+      ARTIFACT_DIR:
+        description: 构建产物目录（相对**仓库根**，因为远程构建在仓库根执行）；留空则 next=.next、vite=dist
+        required: false
+        type: string
+        default: ""
+      STAGING_WEB_PORT:
+        description: 预检起服端口
+        required: false
+        type: number
+        default: 4173
+      EXPECT_PATH:
+        description: 预检请求路径
+        required: false
+        type: string
+        default: /
+      EXPECT_STATUS:
+        description: 期望 HTTP 状态码
+        required: false
+        type: number
+        default: 200
+      EXPECT_TEXT:
+        description: 期望页面包含的文本；留空则跳过文本断言
+        required: false
+        type: string
+        default: ""
+      RUNNER_LABELS:
+        description: runner 标签 JSON 数组（调度用，构建机为 .76）
+        required: false
+        type: string
+        default: '["self-hosted","linux","x64"]'
+    secrets:
+      MINIO_HOST:
+        required: true
+      CI_MINIO_AK:
+        required: true
+      CI_MINIO_SK:
+        required: true
+      PRECHECK_MINIO_AK:
+        required: true
+      PRECHECK_MINIO_SK:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ fromJSON(inputs.RUNNER_LABELS) }}
+    timeout-minutes: 90
+    outputs:
+      sha12: ${{ steps.p.outputs.sha12 }}
+      artifact_dir: ${{ steps.p.outputs.artifact_dir }}
+      tgz: ${{ steps.p.outputs.tgz }}
+    steps:
+      # a. 取源码
+      - uses: actions/checkout@v4
+
+      - name: 解析参数（产物目录 / sha12 / tgz 路径）
+        id: p
+        shell: bash
+        env:
+          PROJ: ${{ inputs.PROJ }}
+          FRAMEWORK: ${{ inputs.FRAMEWORK }}
+          ARTIFACT_DIR: ${{ inputs.ARTIFACT_DIR }}
+        run: |
+          set -euo pipefail
+          case "$FRAMEWORK" in
+            next) def=".next" ;;
+            vite) def="dist" ;;
+            *) echo "FRAMEWORK 必须是 next 或 vite，收到: $FRAMEWORK"; exit 2 ;;
+          esac
+          art="${ARTIFACT_DIR:-$def}"
+          sha12="${GITHUB_SHA:0:12}"
+          {
+            echo "artifact_dir=$art"
+            echo "sha12=$sha12"
+            echo "tgz=build-cache/${PROJ}/fe-${sha12}.tgz"
+          } >> "$GITHUB_OUTPUT"
+          echo "PROJ=${PROJ} FRAMEWORK=${FRAMEWORK} ARTIFACT_DIR=${art}"
+
+      # b. rsync 源码到 .76（--delete 保留 node_modules/.next/dist 等缓存目录）
+      - name: rsync 源码到构建机 .76（保留缓存）
+        shell: bash
+        env:
+          PROJ: ${{ inputs.PROJ }}
+        run: |
+          set -euo pipefail
+          ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" "mkdir -p ${BUILD_DIR}/${PROJ}"
+          rsync -az --delete \
+            --exclude node_modules --exclude .git --exclude .next \
+            --exclude dist --exclude .turbo \
+            -e "ssh -i ~/.ssh/ci-build -o BatchMode=yes" \
+            "${GITHUB_WORKSPACE}/" "${BUILD_HOST}:${BUILD_DIR}/${PROJ}/"
+
+      # c. 远程构建（必须经 heavy-build 双槽；退出码 75 = 双槽已满且排队 1800s 超时）
+      - name: 远程构建（heavy-build 双槽，退出码 75 自动重试 2 次）
+        shell: bash
+        env:
+          PROJ: ${{ inputs.PROJ }}
+          BUILD_CMD: ${{ inputs.BUILD_CMD }}
+        run: |
+          set -euo pipefail
+          remote_build() {
+            ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" \
+              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc '$BUILD_CMD'"
+          }
+          attempt=0
+          max_retry=2
+          until remote_build; do
+            rc=$?
+            if [ "$rc" -ne 75 ]; then
+              echo "::error::构建失败（rc=${rc}），非繁忙类错误，不重试"
+              exit "$rc"
+            fi
+            attempt=$((attempt + 1))
+            if [ "$attempt" -gt "$max_retry" ]; then
+              echo "::error::构建机繁忙，请稍后重试（heavy-build 双槽排队 1800s 超时，已重试 ${max_retry} 次）"
+              exit 75
+            fi
+            echo "heavy-build 双槽已满（rc=75），第 ${attempt}/${max_retry} 次重试，间隔 120s"
+            sleep 120
+          done
+          echo "remote_build_ok"
+
+      # d. 远程打包 + 拉回 + 清理
+      - name: 远程打包并拉回制品
+        shell: bash
+        env:
+          PROJ: ${{ inputs.PROJ }}
+        run: |
+          set -euo pipefail
+          sha12="${{ steps.p.outputs.sha12 }}"
+          art="${{ steps.p.outputs.artifact_dir }}"
+          mkdir -p "build-cache/${PROJ}"
+          ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" \
+            "cd ${BUILD_DIR}/${PROJ} && test -d '${art}' && tar -czf /tmp/fe-${sha12}.tgz '${art}'"
+          rsync -az -e "ssh -i ~/.ssh/ci-build -o BatchMode=yes" \
+            "${BUILD_HOST}:/tmp/fe-${sha12}.tgz" "build-cache/${PROJ}/"
+          ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" "rm -f /tmp/fe-${sha12}.tgz"
+          ls -l "build-cache/${PROJ}/fe-${sha12}.tgz"
+
+      # e. 上传 MinIO（凭证只在 runner，构建机不持有）
+      - name: 上传制品到 MinIO（CI 账号 → bucket build-cache）
+        shell: bash
+        env:
+          MC_HOST_CI: "http://${{ secrets.CI_MINIO_AK }}:${{ secrets.CI_MINIO_SK }}@${{ secrets.MINIO_HOST }}"
+          PROJ: ${{ inputs.PROJ }}
+        run: |
+          set -euo pipefail
+          sha12="${{ steps.p.outputs.sha12 }}"
+          mc alias set ci "$MC_HOST_CI" >/dev/null
+          mc mb -p "ci/${BUILD_BUCKET}" >/dev/null 2>&1 || true
+          # 键规则与 .41 stagingctl 一致：<PROJ>/fe-<sha12>.tgz
+          mc cp "build-cache/${PROJ}/fe-${sha12}.tgz" "ci/${BUILD_BUCKET}/${PROJ}/fe-${sha12}.tgz"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.PROJ }}-fe-${{ steps.p.outputs.sha12 }}
+          path: ${{ steps.p.outputs.tgz }}
+          retention-days: 7
+
+  precheck:
+    needs: build
+    runs-on: ${{ fromJSON(inputs.RUNNER_LABELS) }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 取回构建制品
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.PROJ }}-fe-${{ needs.build.outputs.sha12 }}
+          path: build-cache/${{ inputs.PROJ }}
+
+      - name: 解包制品到工作区根（ARTIFACT_DIR 为仓库根相对路径）
+        shell: bash
+        env:
+          PROJ: ${{ inputs.PROJ }}
+          SHA12: ${{ needs.build.outputs.sha12 }}
+        run: |
+          set -euo pipefail
+          tgz="$GITHUB_WORKSPACE/build-cache/${PROJ}/fe-${SHA12}.tgz"
+          test -f "$tgz" || { echo "缺少制品: $tgz"; exit 3; }
+          tar -C "$GITHUB_WORKSPACE" -xzf "$tgz"
+          test -d "${{ needs.build.outputs.artifact_dir }}" || {
+            echo "解包后找不到产物目录: ${{ needs.build.outputs.artifact_dir }}"; exit 3; }
+
+      # next 需要运行时依赖才能 next start；vite 是纯静态文件，不装依赖
+      - name: 安装运行时依赖（仅 next，--prod）
+        if: inputs.FRAMEWORK == 'next'
+        working-directory: ${{ inputs.BUILD_ROOT }}
+        run: pnpm install --prod --frozen-lockfile
+
+      - name: 起服 + HTTP 断言 + 存证（退出即关服）
+        shell: bash
+        env:
+          PROJ: ${{ inputs.PROJ }}
+          FRAMEWORK: ${{ inputs.FRAMEWORK }}
+          BUILD_ROOT: ${{ inputs.BUILD_ROOT }}
+          ARTIFACT_DIR: ${{ needs.build.outputs.artifact_dir }}
+          STAGING_WEB_PORT: ${{ inputs.STAGING_WEB_PORT }}
+          EXPECT_PATH: ${{ inputs.EXPECT_PATH }}
+          EXPECT_STATUS: ${{ inputs.EXPECT_STATUS }}
+          EXPECT_TEXT: ${{ inputs.EXPECT_TEXT }}
+        run: |
+          set -euo pipefail
+          REF="${{ github.head_ref || github.ref_name }}"
+          REF="${REF//\//_}"
+          EVID="$GITHUB_WORKSPACE/precheck/${PROJ}/${REF}"
+          mkdir -p "$EVID"
+          PORT="$STAGING_WEB_PORT"
+          case "$FRAMEWORK" in
+            next)
+              cd "$BUILD_ROOT"
+              pnpm exec next start -p "$PORT" > "$EVID/staging.log" 2>&1 &
+              ;;
+            vite)
+              # 静态产物不自带服务器：用 python3 内置 http.server，不装任何依赖
+              python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$ARTIFACT_DIR" \
+                > "$EVID/staging.log" 2>&1 &
+              ;;
+            *) echo "FRAMEWORK 非法: $FRAMEWORK"; exit 2 ;;
+          esac
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          ok=0
+          for _ in $(seq 1 40); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}${EXPECT_PATH}" || true)
+            if [ "$code" = "$EXPECT_STATUS" ]; then ok=1; break; fi
+            sleep 1
+          done
+          curl -s -D "$EVID/headers.txt" -o "$EVID/index.html" -w '%{http_code}\n' \
+            "http://127.0.0.1:${PORT}${EXPECT_PATH}" > "$EVID/status.txt" || true
+          {
+            echo "port=$PORT"
+            echo "path=$EXPECT_PATH"
+            echo "expect_status=$EXPECT_STATUS"
+            echo "actual_status=$(cat "$EVID/status.txt")"
+            echo "framework=$FRAMEWORK"
+          } > "$EVID/meta.txt"
+          if [ "$ok" != "1" ]; then
+            echo "预检失败: 期望 $EXPECT_STATUS 实际 $(cat "$EVID/status.txt")"; exit 4
+          fi
+          if [ -n "$EXPECT_TEXT" ]; then
+            grep -qF "$EXPECT_TEXT" "$EVID/index.html" || { echo "断言失败: 未找到 EXPECT_TEXT"; exit 5; }
+            echo "assert_text=ok" >> "$EVID/meta.txt"
+          fi
+          echo "PRECHECK_OK"
+
+      - name: 证据上传到 MinIO（PRECHECK 账号 → bucket precheck）
+        shell: bash
+        env:
+          MC_HOST_PC: "http://${{ secrets.PRECHECK_MINIO_AK }}:${{ secrets.PRECHECK_MINIO_SK }}@${{ secrets.MINIO_HOST }}"
+          PROJ: ${{ inputs.PROJ }}
+        run: |
+          set -euo pipefail
+          REF="${{ github.head_ref || github.ref_name }}"; REF="${REF//\//_}"
+          mc alias set pc "$MC_HOST_PC" >/dev/null
+          mc mb -p "pc/${PRECHECK_BUCKET}" >/dev/null 2>&1 || true
+          # 键规则：<PROJ>/<ref>/（桶名已表达用途，键内不再重复 precheck/）
+          mc cp --recursive "precheck/${PROJ}/${REF}/" "pc/${PRECHECK_BUCKET}/${PROJ}/${REF}/"
+
+      - name: 证据留存为 action artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.PROJ }}-precheck-evidence
+          path: precheck/${{ inputs.PROJ }}/
+          retention-days: 7
