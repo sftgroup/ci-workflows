@@ -1,6 +1,9 @@
 # doc/ci-templates/build-precheck.yml
-# 模板版本: v1.3.2 (2026-11-29)
+# 模板版本: v1.3.3 (2026-11-29)
 # 变更:
+#   v1.3.3 修复制品包名不一致（所有项目首跑必踩）：v1.3.2 拉回时落到目录、保留远端名 fe-<PROJ>-<sha12>.tgz，
+#          而下游校验/上传/解包按 fe-<sha12>.tgz 取 → ls exit 2；现拉回直接落成 build-cache/<PROJ>/fe-<sha12>.tgz
+#          （.76 /tmp 仍用 fe-<PROJ>-<sha12>.tgz 防多项目撞名）；远程构建注入 CI_TEMPLATE_VERSION=v1.3.3
 #   v1.3.2 修复 tar -tzf | head 在 pipefail 下 rc=141（改 sed -n '1,5p'，sed 读完整个流不产生 SIGPIPE）；
 #          删除 $RUNNER_TEMP 下的 flock（每 job 独立目录、且只作用于单台 runner，跨 job/跨机零互斥），
 #          改用 job 级 concurrency {group: ci-build-<PROJ>, cancel-in-progress: false}（GitHub 层面、跨 runner 生效）；
@@ -166,7 +169,7 @@ jobs:
           # c. 远程构建（heavy-build 双槽；退出码 75 = 可重试）
           remote_build() {
             ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" \
-              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc 'CI_TEMPLATE_VERSION=v1.3.2 ${BUILD_CMD}'"
+              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc 'CI_TEMPLATE_VERSION=v1.3.3 ${BUILD_CMD}'"
           }
           attempt=0
           max_retry=2
@@ -191,7 +194,7 @@ jobs:
           ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" \
             "cd ${BUILD_DIR}/${PROJ} || exit 7; test -d '${REMOTE_ART}' || { echo '产物目录不存在: ${REMOTE_ART}' >&2; exit 7; }; tar -C '${ART_PARENT}' -czf /tmp/fe-${PROJ}-${sha12}.tgz '${ART_BASE}'"
           rsync -az -e "ssh -i ~/.ssh/ci-build -o BatchMode=yes" \
-            "${BUILD_HOST}:/tmp/fe-${PROJ}-${sha12}.tgz" "build-cache/${PROJ}/"
+            "${BUILD_HOST}:/tmp/fe-${PROJ}-${sha12}.tgz" "build-cache/${PROJ}/fe-${sha12}.tgz"
           ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" "rm -f /tmp/fe-${PROJ}-${sha12}.tgz"
           ls -l "build-cache/${PROJ}/fe-${sha12}.tgz"
           echo "tgz 首层（.41 期望 .next/ 或 dist/）:"
