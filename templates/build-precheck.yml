@@ -1,12 +1,14 @@
 # doc/ci-templates/build-precheck.yml
-# 模板版本: v1.3.0 (2026-11-29)
+# 模板版本: v1.3.1 (2026-11-29)
 # 变更:
-#   v1.3.0 构建改到 .76 共享构建机（rsync → heavy-build 双槽 → 远程打包拉回）；heavy-build 退出码 75 视为可重试（2 次/120s）；
-#          precheck 不再全量装依赖（vite 用内置静态服务器；next 只装 --prod）；NODE_VERSION 保持删除（Node 由 .76 决定，当前 22.20.0）
-#   v1.2.0 修正 MinIO 桶/键（与 .41 stagingctl 对齐）；新增 BUILD_CMD；三个 job 固定桶名，取消 MINIO_BUCKET 输入
-#   v1.1.0 移除 NODE_VERSION 参数（Node 由 runner 预装提供）
+#   v1.3.1 修正 mc alias（改分参 + --config-dir，URL 内嵌凭据不可用）；制品包改为以产物目录为根打（tar -C dirname basename），
+#          与 .41 has_artifact 的 current/.next/BUILD_ID、current/dist/index.html 对齐；precheck 解到 $GITHUB_WORKSPACE/$BUILD_ROOT；
+#          /tmp 包名加 PROJ；同 PROJ 多分支以 flock 串行（只锁槽、不锁目录）
+#   v1.3.0 构建改到 .76 共享构建机（rsync → heavy-build 双槽 → 远程打包拉回）；退出码 75 重试 2 次/120s；
+#          precheck 不再全量装依赖（vite 用内置静态服务器；next 只装 --prod）
+#   v1.2.0 MinIO 三桶分离（build-cache/precheck/test-shots），与 .41 stagingctl 对齐；新增 BUILD_CMD
+#   v1.1.0 移除 NODE_VERSION 参数
 # 用法: 复制到目标仓库 .github/workflows/build-precheck.yml，组内 uses: ./.github/workflows/build-precheck.yml（版本由平台同步，见 README §1）
-# 前端两套形态由 FRAMEWORK 区分: next -> 产物 .next；vite -> 产物 dist
 name: build-precheck
 
 env:
@@ -29,7 +31,7 @@ on:
         required: true
         type: string
       BUILD_ROOT:
-        description: 前端工程根目录（相对仓库根，precheck 解包/起服用）
+        description: 前端工程根目录（相对仓库根；precheck 解包/起服的基准）
         required: false
         type: string
         default: .
@@ -39,7 +41,7 @@ on:
         type: string
         default: pnpm build
       ARTIFACT_DIR:
-        description: 构建产物目录（相对**仓库根**，因为远程构建在仓库根执行）；留空则 next=.next、vite=dist
+        description: 构建产物目录（**相对 BUILD_ROOT**）；留空 next=.next、vite=dist。必须落在 .next 或 dist，否则 .41 判无产物
         required: false
         type: string
         default: ""
@@ -86,21 +88,24 @@ permissions:
 jobs:
   build:
     runs-on: ${{ fromJSON(inputs.RUNNER_LABELS) }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     outputs:
       sha12: ${{ steps.p.outputs.sha12 }}
-      artifact_dir: ${{ steps.p.outputs.artifact_dir }}
+      art_base: ${{ steps.p.outputs.art_base }}
+      art_parent: ${{ steps.p.outputs.art_parent }}
+      remote_art: ${{ steps.p.outputs.remote_art }}
       tgz: ${{ steps.p.outputs.tgz }}
     steps:
       # a. 取源码
       - uses: actions/checkout@v4
 
-      - name: 解析参数（产物目录 / sha12 / tgz 路径）
+      - name: 解析参数（产物路径 / sha12 / tgz）
         id: p
         shell: bash
         env:
           PROJ: ${{ inputs.PROJ }}
           FRAMEWORK: ${{ inputs.FRAMEWORK }}
+          BUILD_ROOT: ${{ inputs.BUILD_ROOT }}
           ARTIFACT_DIR: ${{ inputs.ARTIFACT_DIR }}
         run: |
           set -euo pipefail
@@ -110,21 +115,46 @@ jobs:
             *) echo "FRAMEWORK 必须是 next 或 vite，收到: $FRAMEWORK"; exit 2 ;;
           esac
           art="${ARTIFACT_DIR:-$def}"
+          case "$art" in
+            .next|dist) ;;
+            *) echo "::warning::ARTIFACT_DIR=${art} 不是 .next/dist，.41 has_artifact 会判「无产物」" ;;
+          esac
+          br="$BUILD_ROOT"; [ "$br" = "." ] && br=""
+          remote_art="${br:+$br/}${art}"
+          art_parent="$(dirname "$remote_art")"
+          art_base="$(basename "$remote_art")"
           sha12="${GITHUB_SHA:0:12}"
           {
-            echo "artifact_dir=$art"
             echo "sha12=$sha12"
+            echo "art_parent=$art_parent"
+            echo "art_base=$art_base"
+            echo "remote_art=$remote_art"
             echo "tgz=build-cache/${PROJ}/fe-${sha12}.tgz"
           } >> "$GITHUB_OUTPUT"
-          echo "PROJ=${PROJ} FRAMEWORK=${FRAMEWORK} ARTIFACT_DIR=${art}"
+          printf 'PROJ=%s FRAMEWORK=%s BUILD_ROOT=%s ARTIFACT_DIR=%s -> remote=%s\n' \
+            "$PROJ" "$FRAMEWORK" "$BUILD_ROOT" "$art" "$remote_art"
 
-      # b. rsync 源码到 .76（--delete 保留 node_modules/.next/dist 等缓存目录）
-      - name: rsync 源码到构建机 .76（保留缓存）
+      # b+c+d. 远程构建会话：同一 PROJ 以 flock 串行（只锁槽、不锁目录；不同 PROJ 并行）
+      - name: 远程构建会话（rsync → heavy-build → 打包拉回）
         shell: bash
         env:
           PROJ: ${{ inputs.PROJ }}
+          BUILD_CMD: ${{ inputs.BUILD_CMD }}
+          ART_PARENT: ${{ steps.p.outputs.art_parent }}
+          ART_BASE: ${{ steps.p.outputs.art_base }}
+          REMOTE_ART: ${{ steps.p.outputs.remote_art }}
         run: |
           set -euo pipefail
+          sha12="${{ steps.p.outputs.sha12 }}"
+          lock="${RUNNER_TEMP}/ci-build-${PROJ}.lock"
+          exec 9>"$lock"
+          echo "等待 ${PROJ} 构建槽（同 PROJ 串行，不同 PROJ 并行；只锁槽不锁目录）..."
+          if ! flock -w 1800 9; then
+            echo "::error::等待 ${PROJ} 构建槽超时（1800s），请稍后重试"
+            exit 6
+          fi
+
+          # b. rsync 源码到 .76（--delete 保留 node_modules/.next/dist/.turbo 缓存）
           ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" "mkdir -p ${BUILD_DIR}/${PROJ}"
           rsync -az --delete \
             --exclude node_modules --exclude .git --exclude .next \
@@ -132,14 +162,7 @@ jobs:
             -e "ssh -i ~/.ssh/ci-build -o BatchMode=yes" \
             "${GITHUB_WORKSPACE}/" "${BUILD_HOST}:${BUILD_DIR}/${PROJ}/"
 
-      # c. 远程构建（必须经 heavy-build 双槽；退出码 75 = 双槽已满且排队 1800s 超时）
-      - name: 远程构建（heavy-build 双槽，退出码 75 自动重试 2 次）
-        shell: bash
-        env:
-          PROJ: ${{ inputs.PROJ }}
-          BUILD_CMD: ${{ inputs.BUILD_CMD }}
-        run: |
-          set -euo pipefail
+          # c. 远程构建（heavy-build 双槽；退出码 75 = 可重试）
           remote_build() {
             ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" \
               "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc '$BUILD_CMD'"
@@ -162,36 +185,35 @@ jobs:
           done
           echo "remote_build_ok"
 
-      # d. 远程打包 + 拉回 + 清理
-      - name: 远程打包并拉回制品
-        shell: bash
-        env:
-          PROJ: ${{ inputs.PROJ }}
-        run: |
-          set -euo pipefail
-          sha12="${{ steps.p.outputs.sha12 }}"
-          art="${{ steps.p.outputs.artifact_dir }}"
+          # d. 远程打包（以产物目录为根）+ 拉回 + 清理
           mkdir -p "build-cache/${PROJ}"
           ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" \
-            "cd ${BUILD_DIR}/${PROJ} && test -d '${art}' && tar -czf /tmp/fe-${sha12}.tgz '${art}'"
+            "cd ${BUILD_DIR}/${PROJ} || exit 7; test -d '${REMOTE_ART}' || { echo '产物目录不存在: ${REMOTE_ART}' >&2; exit 7; }; tar -C '${ART_PARENT}' -czf /tmp/fe-${PROJ}-${sha12}.tgz '${ART_BASE}'"
           rsync -az -e "ssh -i ~/.ssh/ci-build -o BatchMode=yes" \
-            "${BUILD_HOST}:/tmp/fe-${sha12}.tgz" "build-cache/${PROJ}/"
-          ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" "rm -f /tmp/fe-${sha12}.tgz"
+            "${BUILD_HOST}:/tmp/fe-${PROJ}-${sha12}.tgz" "build-cache/${PROJ}/"
+          ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" "rm -f /tmp/fe-${PROJ}-${sha12}.tgz"
           ls -l "build-cache/${PROJ}/fe-${sha12}.tgz"
+          echo "tgz 首层（.41 期望 .next/ 或 dist/）:"
+          tar -tzf "build-cache/${PROJ}/fe-${sha12}.tgz" | head -5
 
-      # e. 上传 MinIO（凭证只在 runner，构建机不持有）
+      # e. 上传 MinIO（凭证只在 runner；mc 必须分参，且用独立 config-dir）
       - name: 上传制品到 MinIO（CI 账号 → bucket build-cache）
         shell: bash
         env:
-          MC_HOST_CI: "http://${{ secrets.CI_MINIO_AK }}:${{ secrets.CI_MINIO_SK }}@${{ secrets.MINIO_HOST }}"
           PROJ: ${{ inputs.PROJ }}
+          MINIO_HOST: ${{ secrets.MINIO_HOST }}
+          CI_MINIO_AK: ${{ secrets.CI_MINIO_AK }}
+          CI_MINIO_SK: ${{ secrets.CI_MINIO_SK }}
         run: |
           set -euo pipefail
           sha12="${{ steps.p.outputs.sha12 }}"
-          mc alias set ci "$MC_HOST_CI" >/dev/null
-          mc mb -p "ci/${BUILD_BUCKET}" >/dev/null 2>&1 || true
+          CFG="$RUNNER_TEMP/mc"; mkdir -p "$CFG"
+          # 分参形式：URL 内嵌凭据（http://AK:SK@host）mc 不解析，会 12s 无返回并写不进别名
+          mc --config-dir "$CFG" alias set ci "http://${MINIO_HOST}" "$CI_MINIO_AK" "$CI_MINIO_SK"
+          mc --config-dir "$CFG" mb -p "ci/${BUILD_BUCKET}" >/dev/null 2>&1 || true
           # 键规则与 .41 stagingctl 一致：<PROJ>/fe-<sha12>.tgz
-          mc cp "build-cache/${PROJ}/fe-${sha12}.tgz" "ci/${BUILD_BUCKET}/${PROJ}/fe-${sha12}.tgz"
+          mc --config-dir "$CFG" cp "build-cache/${PROJ}/fe-${sha12}.tgz" "ci/${BUILD_BUCKET}/${PROJ}/fe-${sha12}.tgz"
+          mc --config-dir "$CFG" stat "ci/${BUILD_BUCKET}/${PROJ}/fe-${sha12}.tgz" | sed -n '1,6p'
 
       - uses: actions/upload-artifact@v4
         with:
@@ -212,18 +234,22 @@ jobs:
           name: ${{ inputs.PROJ }}-fe-${{ needs.build.outputs.sha12 }}
           path: build-cache/${{ inputs.PROJ }}
 
-      - name: 解包制品到工作区根（ARTIFACT_DIR 为仓库根相对路径）
+      - name: 解包制品到 $GITHUB_WORKSPACE/$BUILD_ROOT（包根即产物目录）
         shell: bash
         env:
           PROJ: ${{ inputs.PROJ }}
           SHA12: ${{ needs.build.outputs.sha12 }}
+          BUILD_ROOT: ${{ inputs.BUILD_ROOT }}
+          ART_BASE: ${{ needs.build.outputs.art_base }}
         run: |
           set -euo pipefail
           tgz="$GITHUB_WORKSPACE/build-cache/${PROJ}/fe-${SHA12}.tgz"
           test -f "$tgz" || { echo "缺少制品: $tgz"; exit 3; }
-          tar -C "$GITHUB_WORKSPACE" -xzf "$tgz"
-          test -d "${{ needs.build.outputs.artifact_dir }}" || {
-            echo "解包后找不到产物目录: ${{ needs.build.outputs.artifact_dir }}"; exit 3; }
+          echo "tgz 首层:"; tar -tzf "$tgz" | head -5
+          mkdir -p "$GITHUB_WORKSPACE/${BUILD_ROOT}"
+          tar -C "$GITHUB_WORKSPACE/${BUILD_ROOT}" -xzf "$tgz"
+          test -d "${BUILD_ROOT}/${ART_BASE}" || {
+            echo "解包后找不到产物目录: ${BUILD_ROOT}/${ART_BASE}"; exit 3; }
 
       # next 需要运行时依赖才能 next start；vite 是纯静态文件，不装依赖
       - name: 安装运行时依赖（仅 next，--prod）
@@ -231,13 +257,13 @@ jobs:
         working-directory: ${{ inputs.BUILD_ROOT }}
         run: pnpm install --prod --frozen-lockfile
 
-      - name: 起服 + HTTP 断言 + 存证（退出即关服）
+      - name: 起服 + HTTP 断言 + 存证（按产物 basename 起服，退出即关服）
         shell: bash
         env:
           PROJ: ${{ inputs.PROJ }}
           FRAMEWORK: ${{ inputs.FRAMEWORK }}
           BUILD_ROOT: ${{ inputs.BUILD_ROOT }}
-          ARTIFACT_DIR: ${{ needs.build.outputs.artifact_dir }}
+          ART_BASE: ${{ needs.build.outputs.art_base }}
           STAGING_WEB_PORT: ${{ inputs.STAGING_WEB_PORT }}
           EXPECT_PATH: ${{ inputs.EXPECT_PATH }}
           EXPECT_STATUS: ${{ inputs.EXPECT_STATUS }}
@@ -256,7 +282,7 @@ jobs:
               ;;
             vite)
               # 静态产物不自带服务器：用 python3 内置 http.server，不装任何依赖
-              python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "$ARTIFACT_DIR" \
+              python3 -m http.server "$PORT" --bind 127.0.0.1 --directory "${BUILD_ROOT}/${ART_BASE}" \
                 > "$EVID/staging.log" 2>&1 &
               ;;
             *) echo "FRAMEWORK 非法: $FRAMEWORK"; exit 2 ;;
@@ -277,6 +303,7 @@ jobs:
             echo "expect_status=$EXPECT_STATUS"
             echo "actual_status=$(cat "$EVID/status.txt")"
             echo "framework=$FRAMEWORK"
+            echo "serve_dir=${BUILD_ROOT}/${ART_BASE}"
           } > "$EVID/meta.txt"
           if [ "$ok" != "1" ]; then
             echo "预检失败: 期望 $EXPECT_STATUS 实际 $(cat "$EVID/status.txt")"; exit 4
@@ -290,15 +317,18 @@ jobs:
       - name: 证据上传到 MinIO（PRECHECK 账号 → bucket precheck）
         shell: bash
         env:
-          MC_HOST_PC: "http://${{ secrets.PRECHECK_MINIO_AK }}:${{ secrets.PRECHECK_MINIO_SK }}@${{ secrets.MINIO_HOST }}"
           PROJ: ${{ inputs.PROJ }}
+          MINIO_HOST: ${{ secrets.MINIO_HOST }}
+          PRECHECK_MINIO_AK: ${{ secrets.PRECHECK_MINIO_AK }}
+          PRECHECK_MINIO_SK: ${{ secrets.PRECHECK_MINIO_SK }}
         run: |
           set -euo pipefail
           REF="${{ github.head_ref || github.ref_name }}"; REF="${REF//\//_}"
-          mc alias set pc "$MC_HOST_PC" >/dev/null
-          mc mb -p "pc/${PRECHECK_BUCKET}" >/dev/null 2>&1 || true
+          CFG="$RUNNER_TEMP/mc"; mkdir -p "$CFG"
+          mc --config-dir "$CFG" alias set pc "http://${MINIO_HOST}" "$PRECHECK_MINIO_AK" "$PRECHECK_MINIO_SK"
+          mc --config-dir "$CFG" mb -p "pc/${PRECHECK_BUCKET}" >/dev/null 2>&1 || true
           # 键规则：<PROJ>/<ref>/（桶名已表达用途，键内不再重复 precheck/）
-          mc cp --recursive "precheck/${PROJ}/${REF}/" "pc/${PRECHECK_BUCKET}/${PROJ}/${REF}/"
+          mc --config-dir "$CFG" cp --recursive "precheck/${PROJ}/${REF}/" "pc/${PRECHECK_BUCKET}/${PROJ}/${REF}/"
 
       - name: 证据留存为 action artifact
         uses: actions/upload-artifact@v4

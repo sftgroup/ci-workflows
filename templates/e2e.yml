@@ -1,6 +1,7 @@
 # doc/ci-templates/e2e.yml
-# 模板版本: v1.2.0 (2026-11-29)
+# 模板版本: v1.3.1 (2026-11-29)
 # 变更:
+#   v1.3.1 吸收 E2E 组 v5 修正：mc 改分参形式（URL 内嵌凭据不可用）+ --config-dir "$RUNNER_TEMP/mc"
 #   v1.2.0 截图桶固定为 test-shots，键规则改 e2e/<PROJ>/<sha12>/（与 .41 对齐）；取消 MINIO_BUCKET 输入
 #   v1.1.0 移除 NODE_VERSION 参数（Node 由 runner 预装提供，见 README §4）
 # 用法: 复制到目标仓库 .github/workflows/e2e.yml，组内 uses: ./.github/workflows/e2e.yml；runs-on 需带 e2e 标签
@@ -80,17 +81,21 @@ jobs:
         if: always()
         shell: bash
         env:
-          MC_HOST_E2E: "http://${{ secrets.E2E_MINIO_AK }}:${{ secrets.E2E_MINIO_SK }}@${{ secrets.MINIO_HOST }}"
           PROJ: ${{ inputs.PROJ }}
           SHA12: ${{ steps.p.outputs.sha12 }}
+          MINIO_HOST: ${{ secrets.MINIO_HOST }}
+          E2E_MINIO_AK: ${{ secrets.E2E_MINIO_AK }}
+          E2E_MINIO_SK: ${{ secrets.E2E_MINIO_SK }}
         run: |
           set -euo pipefail
           src="test-shots/e2e/${PROJ}/${SHA12}"
           [ -d "$src" ] || { echo "无截图目录: $src"; exit 0; }
-          mc alias set e2e "$MC_HOST_E2E" >/dev/null
-          mc mb -p "e2e/${SHOT_BUCKET}" >/dev/null 2>&1 || true
+          CFG="$RUNNER_TEMP/mc"; mkdir -p "$CFG"
+          # 分参形式：URL 内嵌凭据（http://AK:SK@host）mc 不解析，会 12s 无返回并写不进别名
+          mc --config-dir "$CFG" alias set e2e "http://${MINIO_HOST}" "$E2E_MINIO_AK" "$E2E_MINIO_SK"
+          mc --config-dir "$CFG" mb -p "e2e/${SHOT_BUCKET}" >/dev/null 2>&1 || true
           # 键规则：e2e/<PROJ>/<sha12>/（桶名已表达用途，键内不再重复 test-shots/）
-          mc cp --recursive "$src/" "e2e/${SHOT_BUCKET}/e2e/${PROJ}/${SHA12}/"
+          mc --config-dir "$CFG" cp --recursive "$src/" "e2e/${SHOT_BUCKET}/e2e/${PROJ}/${SHA12}/"
 
       - name: 截图留存为 action artifact
         if: always()
