@@ -1,6 +1,9 @@
 # doc/ci-templates/e2e.yml
-# 模板版本: v1.3.1 (2026-11-29)
+# 模板版本: v1.3.2 (2026-11-29)
 # 变更:
+#   v1.3.2 新增输入 PKG_MANAGER（npm|pnpm，默认 pnpm）：安装依赖按它切换——
+#          npm 用 `npm ci --no-audit --no-fund`，pnpm 保持 `pnpm install --frozen-lockfile`；
+#          供 npm 工程（package-lock.json）使用，pnpm 工程零影响
 #   v1.3.1 吸收 E2E 组 v5 修正：mc 改分参形式（URL 内嵌凭据不可用）+ --config-dir "$RUNNER_TEMP/mc"
 #   v1.2.0 截图桶固定为 test-shots，键规则改 e2e/<PROJ>/<sha12>/（与 .41 对齐）；取消 MINIO_BUCKET 输入
 #   v1.1.0 移除 NODE_VERSION 参数（Node 由 runner 预装提供，见 README §4）
@@ -33,6 +36,11 @@ on:
         required: false
         type: string
         default: '["self-hosted","linux","x64","e2e"]'
+      PKG_MANAGER:
+        description: 依赖管理器 npm 或 pnpm（安装依赖用；npm 工程须填 npm）
+        required: false
+        type: string
+        default: pnpm
     secrets:
       E2E_BASE_URL:
         required: true
@@ -55,7 +63,15 @@ jobs:
 
       - name: 安装依赖
         working-directory: ${{ inputs.BUILD_ROOT }}
-        run: pnpm install --frozen-lockfile
+        env:
+          PKG_MANAGER: ${{ inputs.PKG_MANAGER }}
+        run: |
+          set -euo pipefail
+          case "$PKG_MANAGER" in
+            npm)  npm ci --no-audit --no-fund ;;
+            pnpm) pnpm install --frozen-lockfile ;;
+            *) echo "PKG_MANAGER 必须是 npm 或 pnpm，收到: $PKG_MANAGER"; exit 2 ;;
+          esac
 
       - name: 记录 sha12
         id: p
