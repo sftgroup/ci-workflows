@@ -4,23 +4,29 @@ CI 平台 workflow 模板的**只读发行副本**，单一事实源在 `.236` �
 
 | 文件 | 版本 | 说明 |
 | --- | --- | --- |
-| `templates/build-precheck.yml` | v1.3.2 | 远程构建（.76 的 heavy-build 双槽）→ 制品 → 预检自检 → 存证 |
+| `templates/build-precheck.yml` | v1.3.3 | 远程构建（.76 的 heavy-build 双槽）→ 制品 → 预检自检 → 存证 |
 | `templates/e2e.yml` | v1.3.1 | E2E 执行 → 截图上传（test-shots 桶） |
 
 用法（各组复制，不跨仓库 `uses`）：
 
-1. 取 tag `v1.2` 对应文件，复制到自己仓库的 `.github/workflows/`（文件名保持不变）。
+1. 取 tag `v1.3.3` 对应文件，复制到自己仓库的 `.github/workflows/`（文件名保持不变）。
 2. 业务 workflow 里 `uses: ./.github/workflows/build-precheck.yml`，配 `with` / `secrets: inherit`。
 3. 参数、桶/键规则、职责划线、运行前提见 `templates/build-precheck.yml` 头部与平台文档。
 
-> 本仓库未把文件放在 `.github/workflows/`：发布用 PAT 无 `workflow` scope，GitHub 拒绝推送该路径。因此采用「发行副本 + 各组复制」模式，各组用**各自的令牌**推自己仓库；不做 `uses: sftgroup/ci-workflows/...@v1.2` 直引用。
+> 本仓库未把文件放在 `.github/workflows/`：发布用 PAT 无 `workflow` scope，GitHub 拒绝推送该路径。因此采用「发行副本 + 各组复制」模式，各组用**各自的令牌**推自己仓库；不做 `uses: sftgroup/ci-workflows/...@v1.3.3` 直引用。
 
 ## 注意事项
 
 - **`BUILD_CMD` 禁止含单引号**：模板以 `heavy-build bash -lc '<BUILD_CMD>'` 单引号整体包裹命令，命令内出现 `'` 会破坏远端 quoting。
 - **concurrency 兼容性**：若 GitHub 报 `concurrency is not allowed in reusable workflow`，把 `build` job 的 `concurrency` 段整体挪到**调用方 job**（`jobs.<job>.concurrency`），组名仍用 `ci-build-<PROJ>`、`cancel-in-progress: false`，串行语义不变。
 
-## v1.3.2 关键修正
+## v1.3.3 修正
+
+- **P0 制品包名不一致（所有项目首跑必踩）**：v1.3.2 拉回时落到目录、保留远端名 `fe-<PROJ>-<sha12>.tgz`，而下游校验/上传/解包按 `fe-<sha12>.tgz` 取 → `ls: cannot access ...: No such file or directory`（exit 2）。keel 首跑实际踩到，曾在仓库内临时 `mv` 归一。v1.3.3 起拉回直接落成 `build-cache/<PROJ>/fe-<sha12>.tgz`；`.76` 的 `/tmp` 仍用 `fe-<PROJ>-<sha12>.tgz`，避免多项目撞名。
+- **升级提示**：仓库里若保留 v1.3.2 时代的临时 `mv build-cache/${PROJ}/fe-${PROJ}-${sha12}.tgz ...`，升级 v1.3.3 后必须删除，否则源文件已不存在、`set -e` 下会失败。
+- 版本标记改为 `CI_TEMPLATE_VERSION=v1.3.3`（`/var/log/heavy-build.log` 的 `cmd=` 自带）。
+
+## v1.3.2 修正
 
 - **P0 SIGPIPE**：`tar -tzf ... | head -5` 在 `set -euo pipefail` 下 rc=141，会让构建/拉回成功后的 MinIO 上传与 artifact 全不执行、precheck 解包前即挂。统一改 `tar -tzf ... | sed -n '1,5p'`（sed 读完整个流，不产生 SIGPIPE）。
 - **P1 串行**：删除 `$RUNNER_TEMP` 下的 `flock`（job 级临时目录不跨 job、只作用单台 runner，跨 job/跨机零互斥）。改用 `build` job 级 `concurrency: {group: ci-build-<PROJ>, cancel-in-progress: false}`，由 GitHub 调度层互斥，跨 4 台 runner 均生效。
