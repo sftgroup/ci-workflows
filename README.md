@@ -15,6 +15,11 @@ CI 平台 workflow 模板的**只读发行副本**，单一事实源在 `.236` �
 
 > 本仓库未把文件放在 `.github/workflows/`：发布用 PAT 无 `workflow` scope，GitHub 拒绝推送该路径。因此采用「发行副本 + 各组复制」模式，各组用**各自的令牌**推自己仓库；不做 `uses: sftgroup/ci-workflows/...@v1.2` 直引用。
 
+## 注意事项
+
+- **`BUILD_CMD` 禁止含单引号**：模板以 `heavy-build bash -lc '<BUILD_CMD>'` 单引号整体包裹命令，命令内出现 `'` 会破坏远端 quoting。
+- **concurrency 兼容性**：若 GitHub 报 `concurrency is not allowed in reusable workflow`，把 `build` job 的 `concurrency` 段整体挪到**调用方 job**（`jobs.<job>.concurrency`），组名仍用 `ci-build-<PROJ>`、`cancel-in-progress: false`，串行语义不变。
+
 ## v1.3.2 关键修正
 
 - **P0 SIGPIPE**：`tar -tzf ... | head -5` 在 `set -euo pipefail` 下 rc=141，会让构建/拉回成功后的 MinIO 上传与 artifact 全不执行、precheck 解包前即挂。统一改 `tar -tzf ... | sed -n '1,5p'`（sed 读完整个流，不产生 SIGPIPE）。
