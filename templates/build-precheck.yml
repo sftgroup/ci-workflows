@@ -1,6 +1,9 @@
 # doc/ci-templates/build-precheck.yml
-# 模板版本: v1.3.3 (2026-11-29)
+# 模板版本: v1.3.4 (2026-11-29)
 # 变更:
+#   v1.3.4 新增输入 PKG_MANAGER（npm|pnpm，默认 pnpm）：next 预检的运行时依赖安装与起服按它切换——
+#          npm 用 `npm ci --omit=dev` + `npx next start`，pnpm 保持 `pnpm install --prod --frozen-lockfile` + `pnpm exec next start`；
+#          供 npm 工程（package-lock.json）使用，pnpm 工程零影响；远程构建注入 CI_TEMPLATE_VERSION=v1.3.4
 #   v1.3.3 修复制品包名不一致（所有项目首跑必踩）：v1.3.2 拉回时落到目录、保留远端名 fe-<PROJ>-<sha12>.tgz，
 #          而下游校验/上传/解包按 fe-<sha12>.tgz 取 → ls exit 2；现拉回直接落成 build-cache/<PROJ>/fe-<sha12>.tgz
 #          （.76 /tmp 仍用 fe-<PROJ>-<sha12>.tgz 防多项目撞名）；远程构建注入 CI_TEMPLATE_VERSION=v1.3.3
@@ -77,6 +80,11 @@ on:
         required: false
         type: string
         default: '["self-hosted","linux","x64"]'
+      PKG_MANAGER:
+        description: 依赖管理器 npm 或 pnpm（仅 next 预检安装运行时依赖与起服用；npm 工程须填 npm）
+        required: false
+        type: string
+        default: pnpm
     secrets:
       MINIO_HOST:
         required: true
@@ -118,12 +126,17 @@ jobs:
           FRAMEWORK: ${{ inputs.FRAMEWORK }}
           BUILD_ROOT: ${{ inputs.BUILD_ROOT }}
           ARTIFACT_DIR: ${{ inputs.ARTIFACT_DIR }}
+          PKG_MANAGER: ${{ inputs.PKG_MANAGER }}
         run: |
           set -euo pipefail
           case "$FRAMEWORK" in
             next) def=".next" ;;
             vite) def="dist" ;;
             *) echo "FRAMEWORK 必须是 next 或 vite，收到: $FRAMEWORK"; exit 2 ;;
+          esac
+          case "$PKG_MANAGER" in
+            npm|pnpm) ;;
+            *) echo "PKG_MANAGER 必须是 npm 或 pnpm，收到: $PKG_MANAGER"; exit 2 ;;
           esac
           art="${ARTIFACT_DIR:-$def}"
           case "$art" in
@@ -169,7 +182,7 @@ jobs:
           # c. 远程构建（heavy-build 双槽；退出码 75 = 可重试）
           remote_build() {
             ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" \
-              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc 'CI_TEMPLATE_VERSION=v1.3.3 ${BUILD_CMD}'"
+              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc 'CI_TEMPLATE_VERSION=v1.3.4 ${BUILD_CMD}'"
           }
           attempt=0
           max_retry=2
@@ -261,7 +274,15 @@ jobs:
       - name: 安装运行时依赖（仅 next，--prod）
         if: inputs.FRAMEWORK == 'next'
         working-directory: ${{ inputs.BUILD_ROOT }}
-        run: pnpm install --prod --frozen-lockfile
+        env:
+          PKG_MANAGER: ${{ inputs.PKG_MANAGER }}
+        run: |
+          set -euo pipefail
+          case "$PKG_MANAGER" in
+            npm)  npm ci --omit=dev --no-audit --no-fund ;;
+            pnpm) pnpm install --prod --frozen-lockfile ;;
+            *) echo "PKG_MANAGER 必须是 npm 或 pnpm，收到: $PKG_MANAGER"; exit 2 ;;
+          esac
 
       - name: 起服 + HTTP 断言 + 存证（按产物 basename 起服，退出即关服）
         shell: bash
@@ -274,6 +295,7 @@ jobs:
           EXPECT_PATH: ${{ inputs.EXPECT_PATH }}
           EXPECT_STATUS: ${{ inputs.EXPECT_STATUS }}
           EXPECT_TEXT: ${{ inputs.EXPECT_TEXT }}
+          PKG_MANAGER: ${{ inputs.PKG_MANAGER }}
         run: |
           set -euo pipefail
           REF="${{ github.head_ref || github.ref_name }}"
@@ -284,7 +306,11 @@ jobs:
           case "$FRAMEWORK" in
             next)
               cd "$BUILD_ROOT"
-              pnpm exec next start -p "$PORT" > "$EVID/staging.log" 2>&1 &
+              case "$PKG_MANAGER" in
+                npm)  npx next start -p "$PORT" > "$EVID/staging.log" 2>&1 & ;;
+                pnpm) pnpm exec next start -p "$PORT" > "$EVID/staging.log" 2>&1 & ;;
+                *) echo "PKG_MANAGER 非法: $PKG_MANAGER"; exit 2 ;;
+              esac
               ;;
             vite)
               # 静态产物不自带服务器：用 python3 内置 http.server，不装任何依赖
