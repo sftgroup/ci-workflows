@@ -4,21 +4,30 @@ CI 平台 workflow 模板的**只读发行副本**，单一事实源在 `.236` �
 
 | 文件 | 版本 | 说明 |
 | --- | --- | --- |
-| `templates/build-precheck.yml` | v1.3.3 | 远程构建（.76 的 heavy-build 双槽）→ 制品 → 预检自检 → 存证 |
-| `templates/e2e.yml` | v1.3.1 | E2E 执行 → 截图上传（test-shots 桶） |
+| `templates/build-precheck.yml` | v1.3.4 | 远程构建（.76 的 heavy-build 双槽）→ 制品 → 预检自检 → 存证 |
+| `templates/e2e.yml` | v1.3.2 | E2E 执行 → 截图上传（test-shots 桶） |
 
 用法（各组复制，不跨仓库 `uses`）：
 
-1. 取 tag `v1.3.3` 对应文件，复制到自己仓库的 `.github/workflows/`（文件名保持不变）。
+1. 取 tag `v1.3.4` 对应文件，复制到自己仓库的 `.github/workflows/`（文件名保持不变）。
 2. 业务 workflow 里 `uses: ./.github/workflows/build-precheck.yml`，配 `with` / `secrets: inherit`。
 3. 参数、桶/键规则、职责划线、运行前提见 `templates/build-precheck.yml` 头部与平台文档。
 
-> 本仓库未把文件放在 `.github/workflows/`：发布用 PAT 无 `workflow` scope，GitHub 拒绝推送该路径。因此采用「发行副本 + 各组复制」模式，各组用**各自的令牌**推自己仓库；不做 `uses: sftgroup/ci-workflows/...@v1.3.3` 直引用。
+> 本仓库未把文件放在 `.github/workflows/`：发布用 PAT 无 `workflow` scope，GitHub 拒绝推送该路径。因此采用「发行副本 + 各组复制」模式，各组用**各自的令牌**推自己仓库；不做 `uses: sftgroup/ci-workflows/...@v1.3.4` 直引用。
 
 ## 注意事项
 
 - **`BUILD_CMD` 禁止含单引号**：模板以 `heavy-build bash -lc '<BUILD_CMD>'` 单引号整体包裹命令，命令内出现 `'` 会破坏远端 quoting。
+- **npm 工程必须设 `PKG_MANAGER=npm`**（v1.3.4 起）：模板的预检运行时依赖安装、`next start` 及 e2e 安装默认按 pnpm 执行；`package-lock.json` 工程不设会因缺 `pnpm-lock.yaml` 失败（与 `BUILD_CMD` 无关）。
 - **concurrency 兼容性**：若 GitHub 报 `concurrency is not allowed in reusable workflow`，把 `build` job 的 `concurrency` 段整体挪到**调用方 job**（`jobs.<job>.concurrency`），组名仍用 `ci-build-<PROJ>`、`cancel-in-progress: false`，串行语义不变。
+
+## v1.3.4 变更
+
+- **新增输入 `PKG_MANAGER`（`npm` | `pnpm`，默认 `pnpm`）**，`build-precheck` 与 `e2e` 同步支持：
+  - `build-precheck` 的 next 预检：`npm` → `npm ci --omit=dev --no-audit --no-fund` + `npx next start`；`pnpm` → `pnpm install --prod --frozen-lockfile` + `pnpm exec next start`（原行为）。
+  - `e2e` 的安装依赖：`npm` → `npm ci --no-audit --no-fund`；`pnpm` → `pnpm install --frozen-lockfile`（原行为）。
+  - 校验：非法值在解析参数/安装步直接 `exit 2`。pnpm 工程不传该参数，行为与 v1.3.3 完全一致。
+- 版本标记改为 `CI_TEMPLATE_VERSION=v1.3.4`；e2e 模板版本号为 v1.3.2。
 
 ## v1.3.3 修正
 
