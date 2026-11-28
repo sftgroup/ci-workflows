@@ -1,6 +1,10 @@
 # doc/ci-templates/build-precheck.yml
-# 模板版本: v1.3.1 (2026-11-29)
+# 模板版本: v1.3.2 (2026-11-29)
 # 变更:
+#   v1.3.2 修复 tar -tzf | head 在 pipefail 下 rc=141（改 sed -n '1,5p'，sed 读完整个流不产生 SIGPIPE）；
+#          删除 $RUNNER_TEMP 下的 flock（每 job 独立目录、且只作用于单台 runner，跨 job/跨机零互斥），
+#          改用 job 级 concurrency {group: ci-build-<PROJ>, cancel-in-progress: false}（GitHub 层面、跨 runner 生效）；
+#          远程构建注入 CI_TEMPLATE_VERSION=v1.3.2，使 /var/log/heavy-build.log 的 cmd= 自带模板版本
 #   v1.3.1 修正 mc alias（改分参 + --config-dir，URL 内嵌凭据不可用）；制品包改为以产物目录为根打（tar -C dirname basename），
 #          与 .41 has_artifact 的 current/.next/BUILD_ID、current/dist/index.html 对齐；precheck 解到 $GITHUB_WORKSPACE/$BUILD_ROOT；
 #          /tmp 包名加 PROJ；同 PROJ 多分支以 flock 串行（只锁槽、不锁目录）
@@ -89,6 +93,10 @@ jobs:
   build:
     runs-on: ${{ fromJSON(inputs.RUNNER_LABELS) }}
     timeout-minutes: 120
+    # 同一 PROJ 串行（GitHub 层面，跨 runner 生效；只串行构建槽、不影响不同 PROJ 并行）
+    concurrency:
+      group: ci-build-${{ inputs.PROJ }}
+      cancel-in-progress: false
     outputs:
       sha12: ${{ steps.p.outputs.sha12 }}
       art_base: ${{ steps.p.outputs.art_base }}
@@ -134,7 +142,7 @@ jobs:
           printf 'PROJ=%s FRAMEWORK=%s BUILD_ROOT=%s ARTIFACT_DIR=%s -> remote=%s\n' \
             "$PROJ" "$FRAMEWORK" "$BUILD_ROOT" "$art" "$remote_art"
 
-      # b+c+d. 远程构建会话：同一 PROJ 以 flock 串行（只锁槽、不锁目录；不同 PROJ 并行）
+      # b+c+d. 远程构建会话（同 PROJ 串行由 job 级 concurrency 保证，跨 runner 生效）
       - name: 远程构建会话（rsync → heavy-build → 打包拉回）
         shell: bash
         env:
@@ -146,13 +154,6 @@ jobs:
         run: |
           set -euo pipefail
           sha12="${{ steps.p.outputs.sha12 }}"
-          lock="${RUNNER_TEMP}/ci-build-${PROJ}.lock"
-          exec 9>"$lock"
-          echo "等待 ${PROJ} 构建槽（同 PROJ 串行，不同 PROJ 并行；只锁槽不锁目录）..."
-          if ! flock -w 1800 9; then
-            echo "::error::等待 ${PROJ} 构建槽超时（1800s），请稍后重试"
-            exit 6
-          fi
 
           # b. rsync 源码到 .76（--delete 保留 node_modules/.next/dist/.turbo 缓存）
           ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" "mkdir -p ${BUILD_DIR}/${PROJ}"
@@ -165,7 +166,7 @@ jobs:
           # c. 远程构建（heavy-build 双槽；退出码 75 = 可重试）
           remote_build() {
             ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" \
-              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc '$BUILD_CMD'"
+              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc 'CI_TEMPLATE_VERSION=v1.3.2 ${BUILD_CMD}'"
           }
           attempt=0
           max_retry=2
@@ -194,7 +195,8 @@ jobs:
           ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" "rm -f /tmp/fe-${PROJ}-${sha12}.tgz"
           ls -l "build-cache/${PROJ}/fe-${sha12}.tgz"
           echo "tgz 首层（.41 期望 .next/ 或 dist/）:"
-          tar -tzf "build-cache/${PROJ}/fe-${sha12}.tgz" | head -5
+          # sed 读完整个流，避免 pipefail 下 tar 收到 SIGPIPE 报 rc=141
+          tar -tzf "build-cache/${PROJ}/fe-${sha12}.tgz" | sed -n '1,5p'
 
       # e. 上传 MinIO（凭证只在 runner；mc 必须分参，且用独立 config-dir）
       - name: 上传制品到 MinIO（CI 账号 → bucket build-cache）
@@ -245,7 +247,8 @@ jobs:
           set -euo pipefail
           tgz="$GITHUB_WORKSPACE/build-cache/${PROJ}/fe-${SHA12}.tgz"
           test -f "$tgz" || { echo "缺少制品: $tgz"; exit 3; }
-          echo "tgz 首层:"; tar -tzf "$tgz" | head -5
+          # sed 读完整个流，避免 pipefail 下 tar 收到 SIGPIPE 报 rc=141
+          echo "tgz 首层:"; tar -tzf "$tgz" | sed -n '1,5p'
           mkdir -p "$GITHUB_WORKSPACE/${BUILD_ROOT}"
           tar -C "$GITHUB_WORKSPACE/${BUILD_ROOT}" -xzf "$tgz"
           test -d "${BUILD_ROOT}/${ART_BASE}" || {
