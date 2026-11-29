@@ -1,6 +1,10 @@
 # doc/ci-templates/build-precheck.yml
-# 模板版本: v1.3.5 (2026-11-29)
+# 模板版本: v1.3.6 (2026-11-29)
 # 变更:
+#   v1.3.6 修复 build→precheck 制品经 GitHub artifact 云端往返（83MB 实测 50KB/s、预检拖到 30 分钟）：
+#          precheck 改为优先用 mc 从 MinIO build-cache 走局域网取 fe-<sha12>.tgz，
+#          失败才回退 actions/download-artifact；artifact 仍上传，仅作归档；
+#          远程构建注入 CI_TEMPLATE_VERSION=v1.3.6
 #   v1.3.5 新增输入 BUILD_HOST（默认 steven@192.168.1.76）：可把构建分流到第二构建机
 #          （如 steven@192.168.1.114）；构建机需具备相同工具链与 heavy-build 双槽；
 #          远程构建注入 CI_TEMPLATE_VERSION=v1.3.5
@@ -191,7 +195,7 @@ jobs:
           # c. 远程构建（heavy-build 双槽；退出码 75 = 可重试）
           remote_build() {
             ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" \
-              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc 'CI_TEMPLATE_VERSION=v1.3.5 ${BUILD_CMD}'"
+              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc 'CI_TEMPLATE_VERSION=v1.3.6 ${BUILD_CMD}'"
           }
           attempt=0
           max_retry=2
@@ -255,7 +259,32 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: 取回构建制品
+      # 制品走局域网 MinIO（build 已上传）；仅在 MinIO 不可用时回退 GitHub artifact
+      - name: 取回构建制品（MinIO 局域网优先）
+        id: fetch
+        shell: bash
+        env:
+          PROJ: ${{ inputs.PROJ }}
+          SHA12: ${{ needs.build.outputs.sha12 }}
+          MINIO_HOST: ${{ secrets.MINIO_HOST }}
+          CI_MINIO_AK: ${{ secrets.CI_MINIO_AK }}
+          CI_MINIO_SK: ${{ secrets.CI_MINIO_SK }}
+        run: |
+          set -euo pipefail
+          mkdir -p "build-cache/${PROJ}"
+          tgz="build-cache/${PROJ}/fe-${SHA12}.tgz"
+          CFG="$RUNNER_TEMP/mc"; mkdir -p "$CFG"
+          if mc --config-dir "$CFG" alias set ci "http://${MINIO_HOST}" "$CI_MINIO_AK" "$CI_MINIO_SK" >/dev/null 2>&1 \
+             && timeout 300 mc --config-dir "$CFG" cp "ci/${BUILD_BUCKET}/${PROJ}/fe-${SHA12}.tgz" "$tgz" 2>/dev/null; then
+            echo "制品已从 MinIO 直取：$(stat -c%s "$tgz") 字节"
+            echo "via=minio" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "::warning::MinIO 直取失败，回退 GitHub artifact（走公网，较慢）"
+          echo "via=artifact" >> "$GITHUB_OUTPUT"
+
+      - name: 回退：从 GitHub artifact 取制品（仅 MinIO 失败时）
+        if: steps.fetch.outputs.via == 'artifact'
         uses: actions/download-artifact@v4
         with:
           name: ${{ inputs.PROJ }}-fe-${{ needs.build.outputs.sha12 }}
