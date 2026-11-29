@@ -5,13 +5,13 @@
 #          npm 用 `npm ci --no-audit --no-fund`，pnpm 保持 `pnpm install --frozen-lockfile`；
 #          供 npm 工程（package-lock.json）使用，pnpm 工程零影响
 #   v1.3.1 吸收 E2E 组 v5 修正：mc 改分参形式（URL 内嵌凭据不可用）+ --config-dir "$RUNNER_TEMP/mc"
-#   v1.2.0 截图桶固定为 test-shots，键规则改 e2e/<PROJ>/<sha12>/（与 .41 对齐）；取消 MINIO_BUCKET 输入
+#   v1.2.0 截图桶固定为 test-shots，键规则改 e2e/<PROJ>/<sha12>/（与内部平台对齐）；取消 MINIO_BUCKET 输入
 #   v1.1.0 移除 NODE_VERSION 参数（Node 由 runner 预装提供，见 README §4）
 # 用法: 复制到目标仓库 .github/workflows/e2e.yml，组内 uses: ./.github/workflows/e2e.yml；runs-on 需带 e2e 标签
 name: e2e
 
 env:
-  # 截图桶固定，必须与 .41 的读取路径一致
+  # 截图桶固定，必须与内部平台的读取路径一致
   SHOT_BUCKET: test-shots
 
 on:

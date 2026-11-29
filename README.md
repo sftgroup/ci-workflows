@@ -1,10 +1,10 @@
 # ci-workflows（模板发行库）
 
-CI 平台 workflow 模板的**只读发行副本**，单一事实源在 `.236` 的 `/home/steven/ci-platform/doc/ci-templates/`。
+CI 平台 workflow 模板的**只读发行副本**，单一事实源在内部平台仓库（不公开）。
 
 | 文件 | 版本 | 说明 |
 | --- | --- | --- |
-| `templates/build-precheck.yml` | v1.3.6 | 远程构建（.76/.114，`BUILD_HOST`）→ MinIO → 预检；制品走局域网，artifact 仅归档 |→ 制品 → 预检自检 → 存证 |
+| `templates/build-precheck.yml` | v1.3.6 | 远程构建（`BUILD_HOST`）→ 对象存储 → 预检；制品走局域网，artifact 仅归档 |
 | `templates/e2e.yml` | v1.3.2 | E2E 执行 → 截图上传（test-shots 桶） |
 
 用法（各组复制，不跨仓库 `uses`）：
@@ -29,7 +29,7 @@ CI 平台 workflow 模板的**只读发行副本**，单一事实源在 `.236` �
 
 ## v1.3.5 变更
 
-- **新增输入 `BUILD_HOST`**（默认 `steven@192.168.1.76`）：可把构建分流到第二构建机，如 `steven@192.168.1.114`；两台需具备相同工具链与 `heavy-build` 双槽。
+- **新增输入 `BUILD_HOST`**：可把构建分流到第二构建机（填 `<user>@<host>`）；两台需具备相同工具链与 `heavy-build` 双槽。
 - `BUILD_HOST` 由顶层 `env` 移入 build job 的 `env`（`${{ inputs.BUILD_HOST }}`）。
 - 版本标记改为 `CI_TEMPLATE_VERSION=v1.3.5`。
 
@@ -43,20 +43,20 @@ CI 平台 workflow 模板的**只读发行副本**，单一事实源在 `.236` �
 
 ## v1.3.3 修正
 
-- **P0 制品包名不一致（所有项目首跑必踩）**：v1.3.2 拉回时落到目录、保留远端名 `fe-<PROJ>-<sha12>.tgz`，而下游校验/上传/解包按 `fe-<sha12>.tgz` 取 → `ls: cannot access ...: No such file or directory`（exit 2）。keel 首跑实际踩到，曾在仓库内临时 `mv` 归一。v1.3.3 起拉回直接落成 `build-cache/<PROJ>/fe-<sha12>.tgz`；`.76` 的 `/tmp` 仍用 `fe-<PROJ>-<sha12>.tgz`，避免多项目撞名。
+- **P0 制品包名不一致（所有项目首跑必踩）**：v1.3.2 拉回时落到目录、保留远端名 `fe-<PROJ>-<sha12>.tgz`，而下游校验/上传/解包按 `fe-<sha12>.tgz` 取 → `ls: cannot access ...: No such file or directory`（exit 2）。keel 首跑实际踩到，曾在仓库内临时 `mv` 归一。v1.3.3 起拉回直接落成 `build-cache/<PROJ>/fe-<sha12>.tgz`；构建机的 `/tmp` 仍用 `fe-<PROJ>-<sha12>.tgz`，避免多项目撞名。
 - **升级提示**：仓库里若保留 v1.3.2 时代的临时 `mv build-cache/${PROJ}/fe-${PROJ}-${sha12}.tgz ...`，升级 v1.3.3 后必须删除，否则源文件已不存在、`set -e` 下会失败。
-- 版本标记改为 `CI_TEMPLATE_VERSION=v1.3.3`（`/var/log/heavy-build.log` 的 `cmd=` 自带）。
+- 版本标记改为 `CI_TEMPLATE_VERSION=v1.3.3`（构建日志的 `cmd=` 自带）。
 
 ## v1.3.2 修正
 
 - **P0 SIGPIPE**：`tar -tzf ... | head -5` 在 `set -euo pipefail` 下 rc=141，会让构建/拉回成功后的 MinIO 上传与 artifact 全不执行、precheck 解包前即挂。统一改 `tar -tzf ... | sed -n '1,5p'`（sed 读完整个流，不产生 SIGPIPE）。
 - **P1 串行**：删除 `$RUNNER_TEMP` 下的 `flock`（job 级临时目录不跨 job、只作用单台 runner，跨 job/跨机零互斥）。改用 `build` job 级 `concurrency: {group: ci-build-<PROJ>, cancel-in-progress: false}`，由 GitHub 调度层互斥，跨 4 台 runner 均生效。
-- **P2 版本标记**：远程构建注入 `CI_TEMPLATE_VERSION=v1.3.2`，`/var/log/heavy-build.log` 的 `cmd=` 自带模板版本，便于按版本归因。
+- **P2 版本标记**：远程构建注入 `CI_TEMPLATE_VERSION=v1.3.2`，构建日志的 `cmd=` 自带模板版本，便于按版本归因。
 
 ## v1.3.1 修正（历史）
 
 - **mc 必须分参**：`mc --config-dir "$RUNNER_TEMP/mc" alias set ci "http://${MINIO_HOST}" "$AK" "$SK"`。URL 内嵌凭据（`http://AK:SK@host`）mc 不解析，12s 不返回且别名不写入；build/precheck/e2e 三处已全改。
-- **制品包根 = 产物目录**：`tar -C "$(dirname art)" "$(basename art)"`，tgz 首层即 `.next/` 或 `dist/`，兼容 `.41 stagingctl has_artifact`；precheck 解到 `$GITHUB_WORKSPACE/$BUILD_ROOT` 并按 basename 断言/起服。
+- **制品包根 = 产物目录**：`tar -C "$(dirname art)" "$(basename art)"`，tgz 首层即 `.next/` 或 `dist/`，兼容内部 `stagingctl has_artifact`；precheck 解到 `$GITHUB_WORKSPACE/$BUILD_ROOT` 并按 basename 断言/起服。
 - `/tmp` 包名加 PROJ（`/tmp/fe-<PROJ>-<sha12>.tgz`）；`ARTIFACT_DIR` 相对 BUILD_ROOT 且限 `.next`/`dist`。
 
 版本对应见 `VERSION`。

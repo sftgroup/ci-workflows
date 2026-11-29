@@ -5,31 +5,31 @@
 #          precheck 改为优先用 mc 从 MinIO build-cache 走局域网取 fe-<sha12>.tgz，
 #          失败才回退 actions/download-artifact；artifact 仍上传，仅作归档；
 #          远程构建注入 CI_TEMPLATE_VERSION=v1.3.6
-#   v1.3.5 新增输入 BUILD_HOST（默认 steven@192.168.1.76）：可把构建分流到第二构建机
-#          （如 steven@192.168.1.114）；构建机需具备相同工具链与 heavy-build 双槽；
+#   v1.3.5 新增输入 BUILD_HOST（由调用方填写 <user>@<host>）：可把构建分流到第二构建机
+#          （如第二构建机）；构建机需具备相同工具链与 heavy-build 双槽；
 #          远程构建注入 CI_TEMPLATE_VERSION=v1.3.5
 #   v1.3.4 新增输入 PKG_MANAGER（npm|pnpm，默认 pnpm）：next 预检的运行时依赖安装与起服按它切换——
 #          npm 用 `npm ci --omit=dev` + `npx next start`，pnpm 保持 `pnpm install --prod --frozen-lockfile` + `pnpm exec next start`；
 #          供 npm 工程（package-lock.json）使用，pnpm 工程零影响；远程构建注入 CI_TEMPLATE_VERSION=v1.3.4
 #   v1.3.3 修复制品包名不一致（所有项目首跑必踩）：v1.3.2 拉回时落到目录、保留远端名 fe-<PROJ>-<sha12>.tgz，
 #          而下游校验/上传/解包按 fe-<sha12>.tgz 取 → ls exit 2；现拉回直接落成 build-cache/<PROJ>/fe-<sha12>.tgz
-#          （.76 /tmp 仍用 fe-<PROJ>-<sha12>.tgz 防多项目撞名）；远程构建注入 CI_TEMPLATE_VERSION=v1.3.3
+#          （构建机 /tmp 仍用 fe-<PROJ>-<sha12>.tgz 防多项目撞名）；远程构建注入 CI_TEMPLATE_VERSION=v1.3.3
 #   v1.3.2 修复 tar -tzf | head 在 pipefail 下 rc=141（改 sed -n '1,5p'，sed 读完整个流不产生 SIGPIPE）；
 #          删除 $RUNNER_TEMP 下的 flock（每 job 独立目录、且只作用于单台 runner，跨 job/跨机零互斥），
 #          改用 job 级 concurrency {group: ci-build-<PROJ>, cancel-in-progress: false}（GitHub 层面、跨 runner 生效）；
-#          远程构建注入 CI_TEMPLATE_VERSION=v1.3.2，使 /var/log/heavy-build.log 的 cmd= 自带模板版本
+#          远程构建注入 CI_TEMPLATE_VERSION=v1.3.2，使构建日志的 cmd= 自带模板版本
 #   v1.3.1 修正 mc alias（改分参 + --config-dir，URL 内嵌凭据不可用）；制品包改为以产物目录为根打（tar -C dirname basename），
-#          与 .41 has_artifact 的 current/.next/BUILD_ID、current/dist/index.html 对齐；precheck 解到 $GITHUB_WORKSPACE/$BUILD_ROOT；
+#          与内部 has_artifact 的 current/.next/BUILD_ID、current/dist/index.html 对齐；precheck 解到 $GITHUB_WORKSPACE/$BUILD_ROOT；
 #          /tmp 包名加 PROJ；同 PROJ 多分支以 flock 串行（只锁槽、不锁目录）
-#   v1.3.0 构建改到 .76 共享构建机（rsync → heavy-build 双槽 → 远程打包拉回）；退出码 75 重试 2 次/120s；
+#   v1.3.0 构建改到共享构建机（rsync → heavy-build 双槽 → 远程打包拉回）；退出码 75 重试 2 次/120s；
 #          precheck 不再全量装依赖（vite 用内置静态服务器；next 只装 --prod）
-#   v1.2.0 MinIO 三桶分离（build-cache/precheck/test-shots），与 .41 stagingctl 对齐；新增 BUILD_CMD
+#   v1.2.0 MinIO 三桶分离（build-cache/precheck/test-shots），与内部 stagingctl 对齐；新增 BUILD_CMD
 #   v1.1.0 移除 NODE_VERSION 参数
 # 用法: 复制到目标仓库 .github/workflows/build-precheck.yml，组内 uses: ./.github/workflows/build-precheck.yml（版本由平台同步，见 README §1）
 name: build-precheck
 
 env:
-  # 三个桶固定，必须与 .41 stagingctl 的读取路径一致
+  # 三个桶固定，必须与内部 stagingctl 的读取路径一致
   BUILD_BUCKET: build-cache
   PRECHECK_BUCKET: precheck
   # 共享构建机目录（方案 B：runner 只做调度，不编译）；主机由 inputs.BUILD_HOST 决定
@@ -57,7 +57,7 @@ on:
         type: string
         default: pnpm build
       ARTIFACT_DIR:
-        description: 构建产物目录（**相对 BUILD_ROOT**）；留空 next=.next、vite=dist。必须落在 .next 或 dist，否则 .41 判无产物
+        description: 构建产物目录（**相对 BUILD_ROOT**）；留空 next=.next、vite=dist。必须落在 .next 或 dist，否则平台判无产物
         required: false
         type: string
         default: ""
@@ -82,7 +82,7 @@ on:
         type: string
         default: ""
       RUNNER_LABELS:
-        description: runner 标签 JSON 数组（调度用，构建机为 .76/.114）
+        description: runner 标签 JSON 数组（调度用）
         required: false
         type: string
         default: '["self-hosted","linux","x64"]'
@@ -92,10 +92,10 @@ on:
         type: string
         default: pnpm
       BUILD_HOST:
-        description: 共享构建机 SSH 目标（默认 .76；可填 steven@192.168.1.114 分流到第二构建机）
+        description: 共享构建机 SSH 目标（<user>@<host>；可填第二构建机分流）
         required: false
         type: string
-        default: steven@192.168.1.76
+        default: ''
     secrets:
       MINIO_HOST:
         required: true
@@ -154,7 +154,7 @@ jobs:
           art="${ARTIFACT_DIR:-$def}"
           case "$art" in
             .next|dist) ;;
-            *) echo "::warning::ARTIFACT_DIR=${art} 不是 .next/dist，.41 has_artifact 会判「无产物」" ;;
+            *) echo "::warning::ARTIFACT_DIR=${art} 不是 .next/dist，平台 has_artifact 会判「无产物」" ;;
           esac
           br="$BUILD_ROOT"; [ "$br" = "." ] && br=""
           remote_art="${br:+$br/}${art}"
@@ -223,7 +223,7 @@ jobs:
             "${BUILD_HOST}:/tmp/fe-${PROJ}-${sha12}.tgz" "build-cache/${PROJ}/fe-${sha12}.tgz"
           ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" "rm -f /tmp/fe-${PROJ}-${sha12}.tgz"
           ls -l "build-cache/${PROJ}/fe-${sha12}.tgz"
-          echo "tgz 首层（.41 期望 .next/ 或 dist/）:"
+          echo "tgz 首层（平台期望 .next/ 或 dist/）:"
           # sed 读完整个流，避免 pipefail 下 tar 收到 SIGPIPE 报 rc=141
           tar -tzf "build-cache/${PROJ}/fe-${sha12}.tgz" | sed -n '1,5p'
 
@@ -242,7 +242,7 @@ jobs:
           # 分参形式：URL 内嵌凭据（http://AK:SK@host）mc 不解析，会 12s 无返回并写不进别名
           mc --config-dir "$CFG" alias set ci "http://${MINIO_HOST}" "$CI_MINIO_AK" "$CI_MINIO_SK"
           mc --config-dir "$CFG" mb -p "ci/${BUILD_BUCKET}" >/dev/null 2>&1 || true
-          # 键规则与 .41 stagingctl 一致：<PROJ>/fe-<sha12>.tgz
+          # 键规则与内部 stagingctl 一致：<PROJ>/fe-<sha12>.tgz
           mc --config-dir "$CFG" cp "build-cache/${PROJ}/fe-${sha12}.tgz" "ci/${BUILD_BUCKET}/${PROJ}/fe-${sha12}.tgz"
           mc --config-dir "$CFG" stat "ci/${BUILD_BUCKET}/${PROJ}/fe-${sha12}.tgz" | sed -n '1,6p'
 
