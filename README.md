@@ -4,12 +4,12 @@ CI 平台 workflow 模板的**只读发行副本**，单一事实源在 `.236` �
 
 | 文件 | 版本 | 说明 |
 | --- | --- | --- |
-| `templates/build-precheck.yml` | v1.3.4 | 远程构建（.76 的 heavy-build 双槽）→ 制品 → 预检自检 → 存证 |
+| `templates/build-precheck.yml` | v1.3.5 | 远程构建（.76/.114 的 heavy-build 双槽，`BUILD_HOST` 选择）→ 制品 → 预检自检 → 存证 |
 | `templates/e2e.yml` | v1.3.2 | E2E 执行 → 截图上传（test-shots 桶） |
 
 用法（各组复制，不跨仓库 `uses`）：
 
-1. 取 tag `v1.3.4` 对应文件，复制到自己仓库的 `.github/workflows/`（文件名保持不变）。
+1. 取 tag `v1.3.5` 对应文件，复制到自己仓库的 `.github/workflows/`（文件名保持不变）。
 2. 业务 workflow 里 `uses: ./.github/workflows/build-precheck.yml`，配 `with` / `secrets: inherit`。
 3. 参数、桶/键规则、职责划线、运行前提见 `templates/build-precheck.yml` 头部与平台文档。
 
@@ -20,6 +20,12 @@ CI 平台 workflow 模板的**只读发行副本**，单一事实源在 `.236` �
 - **`BUILD_CMD` 禁止含单引号**：模板以 `heavy-build bash -lc '<BUILD_CMD>'` 单引号整体包裹命令，命令内出现 `'` 会破坏远端 quoting。
 - **npm 工程必须设 `PKG_MANAGER=npm`**（v1.3.4 起）：模板的预检运行时依赖安装、`next start` 及 e2e 安装默认按 pnpm 执行；`package-lock.json` 工程不设会因缺 `pnpm-lock.yaml` 失败（与 `BUILD_CMD` 无关）。
 - **concurrency 兼容性**：若 GitHub 报 `concurrency is not allowed in reusable workflow`，把 `build` job 的 `concurrency` 段整体挪到**调用方 job**（`jobs.<job>.concurrency`），组名仍用 `ci-build-<PROJ>`、`cancel-in-progress: false`，串行语义不变。
+
+## v1.3.5 变更
+
+- **新增输入 `BUILD_HOST`**（默认 `steven@192.168.1.76`）：可把构建分流到第二构建机，如 `steven@192.168.1.114`；两台需具备相同工具链与 `heavy-build` 双槽。
+- `BUILD_HOST` 由顶层 `env` 移入 build job 的 `env`（`${{ inputs.BUILD_HOST }}`）。
+- 版本标记改为 `CI_TEMPLATE_VERSION=v1.3.5`。
 
 ## v1.3.4 变更
 
