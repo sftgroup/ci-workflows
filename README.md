@@ -4,22 +4,29 @@ CI 平台 workflow 模板的**只读发行副本**，单一事实源在内部平
 
 | 文件 | 版本 | 说明 |
 | --- | --- | --- |
-| `templates/build-precheck.yml` | v1.3.6 | 远程构建（`BUILD_HOST`）→ 对象存储 → 预检；制品走局域网，artifact 仅归档 |
+| `templates/build-precheck.yml` | v1.3.7 | 远程构建（`BUILD_HOST`）→ 对象存储 → 预检；制品走局域网，artifact 仅归档 |
 | `templates/e2e.yml` | v1.3.2 | E2E 执行 → 截图上传（test-shots 桶） |
 
 用法（各组复制，不跨仓库 `uses`）：
 
-1. 取 tag `v1.3.6` 对应文件，复制到自己仓库的 `.github/workflows/`（文件名保持不变）。
+1. 取 tag `v1.3.7` 对应文件，复制到自己仓库的 `.github/workflows/`（文件名保持不变）。
 2. 业务 workflow 里 `uses: ./.github/workflows/build-precheck.yml`，配 `with` / `secrets: inherit`。
 3. 参数、桶/键规则、职责划线、运行前提见 `templates/build-precheck.yml` 头部与平台文档。
 
-> 本仓库未把文件放在 `.github/workflows/`：发布用 PAT 无 `workflow` scope，GitHub 拒绝推送该路径。因此采用「发行副本 + 各组复制」模式，各组用**各自的令牌**推自己仓库；不做 `uses: sftgroup/ci-workflows/...@v1.3.4` 直引用。
+> 本仓库未把文件放在 `.github/workflows/`：发布用 PAT 无 `workflow` scope，GitHub 拒绝推送该路径。因此采用「发行副本 + 各组复制」模式，各组用**各自的令牌**推自己仓库；不做 `uses: sftgroup/ci-workflows/...@v1.3.7` 直引用。
 
 ## 注意事项
 
 - **`BUILD_CMD` 禁止含单引号**：模板以 `heavy-build bash -lc '<BUILD_CMD>'` 单引号整体包裹命令，命令内出现 `'` 会破坏远端 quoting。
 - **npm 工程必须设 `PKG_MANAGER=npm`**（v1.3.4 起）：模板的预检运行时依赖安装、`next start` 及 e2e 安装默认按 pnpm 执行；`package-lock.json` 工程不设会因缺 `pnpm-lock.yaml` 失败（与 `BUILD_CMD` 无关）。
 - **concurrency 兼容性**：若 GitHub 报 `concurrency is not allowed in reusable workflow`，把 `build` job 的 `concurrency` 段整体挪到**调用方 job**（`jobs.<job>.concurrency`），组名仍用 `ci-build-<PROJ>`、`cancel-in-progress: false`，串行语义不变。
+
+## v1.3.7 变更
+
+- **新增输入 `HEAVY`（boolean，默认 `false`）与 `HEAVY_LABELS`（JSON 数组，默认 `["self-hosted","linux","x64","heavy"]`）**：`HEAVY=true` 时 `build` 与 `precheck` 的 `runs-on` 改用 `HEAVY_LABELS`，把重 job 与轻 job 隔离。
+- 语义：软闸门 = 「携带 `heavy` 标签的 runner 实例数」；平台增减标签即可调整并发上限；轻 job 不填该参数、行为不变。
+- 注意：runner 为**仓库级**绑定，同一「池」无法跨仓库共享，该参数只能实现每仓库限流。
+- 版本标记改为 `CI_TEMPLATE_VERSION=v1.3.7`。
 
 ## v1.3.6 变更
 

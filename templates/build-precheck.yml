@@ -1,6 +1,10 @@
 # doc/ci-templates/build-precheck.yml
-# 模板版本: v1.3.6 (2026-11-29)
+# 模板版本: v1.3.7 (2026-11-30)
 # 变更:
+#   v1.3.7 新增输入 HEAVY / HEAVY_LABELS：HEAVY=true 时 build 与 precheck 一起改投 heavy 专用池
+#          （HEAVY_LABELS 默认 ["self-hosted","linux","x64","heavy"]）；平台侧只需控制「打了 heavy 标签的
+#          runner 实例数」即可得到并发上限，形成软闸门（重 job 进池受控、轻 job 不进池不受影响）；
+#          默认 false，现有调用方零影响；远程构建注入 CI_TEMPLATE_VERSION=v1.3.7
 #   v1.3.6 修复 build→precheck 制品经 GitHub artifact 云端往返（83MB 实测 50KB/s、预检拖到 30 分钟）：
 #          precheck 改为优先用 mc 从 MinIO build-cache 走局域网取 fe-<sha12>.tgz，
 #          失败才回退 actions/download-artifact；artifact 仍上传，仅作归档；
@@ -86,6 +90,16 @@ on:
         required: false
         type: string
         default: '["self-hosted","linux","x64"]'
+      HEAVY:
+        description: 走 heavy 专用池（true 时 build 与 precheck 改用 HEAVY_LABELS；池内实例数即并发上限）
+        required: false
+        type: boolean
+        default: false
+      HEAVY_LABELS:
+        description: heavy 池 runner 标签 JSON 数组（仅 HEAVY=true 时使用）
+        required: false
+        type: string
+        default: '["self-hosted","linux","x64","heavy"]'
       PKG_MANAGER:
         description: 依赖管理器 npm 或 pnpm（仅 next 预检安装运行时依赖与起服用；npm 工程须填 npm）
         required: false
@@ -113,7 +127,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: ${{ fromJSON(inputs.RUNNER_LABELS) }}
+    runs-on: ${{ fromJSON(inputs.HEAVY && inputs.HEAVY_LABELS || inputs.RUNNER_LABELS) }}
     timeout-minutes: 120
     # 同一 PROJ 串行（GitHub 层面，跨 runner 生效；只串行构建槽、不影响不同 PROJ 并行）
     concurrency:
@@ -195,7 +209,7 @@ jobs:
           # c. 远程构建（heavy-build 双槽；退出码 75 = 可重试）
           remote_build() {
             ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" \
-              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc 'CI_TEMPLATE_VERSION=v1.3.6 ${BUILD_CMD}'"
+              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc 'CI_TEMPLATE_VERSION=v1.3.7 ${BUILD_CMD}'"
           }
           attempt=0
           max_retry=2
@@ -254,7 +268,7 @@ jobs:
 
   precheck:
     needs: build
-    runs-on: ${{ fromJSON(inputs.RUNNER_LABELS) }}
+    runs-on: ${{ fromJSON(inputs.HEAVY && inputs.HEAVY_LABELS || inputs.RUNNER_LABELS) }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
