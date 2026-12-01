@@ -1,6 +1,9 @@
 # doc/ci-templates/build-precheck.yml
-# 模板版本: v1.3.7 (2026-11-30)
+# 模板版本: v1.3.8 (2026-12-02)
 # 变更:
+#   v1.3.8 新增产物缓存命中（P0）：build 前先查 MinIO build-cache/<PROJ>/fe-<sha12>.tgz，
+#          命中则下载复用并跳过 rsync+远程构建+重复上传（同 sha 重跑几乎零构建）；
+#          下载后 tar -tzf 校验，损坏/失败按未命中处理；远程构建注入 CI_TEMPLATE_VERSION=v1.3.8
 #   v1.3.7 新增输入 HEAVY / HEAVY_LABELS：HEAVY=true 时 build 与 precheck 一起改投 heavy 专用池
 #          （HEAVY_LABELS 默认 ["self-hosted","linux","x64","heavy"]）；平台侧只需控制「打了 heavy 标签的
 #          runner 实例数」即可得到并发上限，形成软闸门（重 job 进池受控、轻 job 不进池不受影响）；
@@ -9,31 +12,31 @@
 #          precheck 改为优先用 mc 从 MinIO build-cache 走局域网取 fe-<sha12>.tgz，
 #          失败才回退 actions/download-artifact；artifact 仍上传，仅作归档；
 #          远程构建注入 CI_TEMPLATE_VERSION=v1.3.6
-#   v1.3.5 新增输入 BUILD_HOST（由调用方填写 <user>@<host>）：可把构建分流到第二构建机
-#          （如第二构建机）；构建机需具备相同工具链与 heavy-build 双槽；
+#   v1.3.5 新增输入 BUILD_HOST（默认 steven@192.168.1.76）：可把构建分流到第二构建机
+#          （如 steven@192.168.1.114）；构建机需具备相同工具链与 heavy-build 双槽；
 #          远程构建注入 CI_TEMPLATE_VERSION=v1.3.5
 #   v1.3.4 新增输入 PKG_MANAGER（npm|pnpm，默认 pnpm）：next 预检的运行时依赖安装与起服按它切换——
 #          npm 用 `npm ci --omit=dev` + `npx next start`，pnpm 保持 `pnpm install --prod --frozen-lockfile` + `pnpm exec next start`；
 #          供 npm 工程（package-lock.json）使用，pnpm 工程零影响；远程构建注入 CI_TEMPLATE_VERSION=v1.3.4
 #   v1.3.3 修复制品包名不一致（所有项目首跑必踩）：v1.3.2 拉回时落到目录、保留远端名 fe-<PROJ>-<sha12>.tgz，
 #          而下游校验/上传/解包按 fe-<sha12>.tgz 取 → ls exit 2；现拉回直接落成 build-cache/<PROJ>/fe-<sha12>.tgz
-#          （构建机 /tmp 仍用 fe-<PROJ>-<sha12>.tgz 防多项目撞名）；远程构建注入 CI_TEMPLATE_VERSION=v1.3.3
+#          （.76 /tmp 仍用 fe-<PROJ>-<sha12>.tgz 防多项目撞名）；远程构建注入 CI_TEMPLATE_VERSION=v1.3.3
 #   v1.3.2 修复 tar -tzf | head 在 pipefail 下 rc=141（改 sed -n '1,5p'，sed 读完整个流不产生 SIGPIPE）；
 #          删除 $RUNNER_TEMP 下的 flock（每 job 独立目录、且只作用于单台 runner，跨 job/跨机零互斥），
 #          改用 job 级 concurrency {group: ci-build-<PROJ>, cancel-in-progress: false}（GitHub 层面、跨 runner 生效）；
-#          远程构建注入 CI_TEMPLATE_VERSION=v1.3.2，使构建日志的 cmd= 自带模板版本
+#          远程构建注入 CI_TEMPLATE_VERSION=v1.3.2，使 /var/log/heavy-build.log 的 cmd= 自带模板版本
 #   v1.3.1 修正 mc alias（改分参 + --config-dir，URL 内嵌凭据不可用）；制品包改为以产物目录为根打（tar -C dirname basename），
-#          与内部 has_artifact 的 current/.next/BUILD_ID、current/dist/index.html 对齐；precheck 解到 $GITHUB_WORKSPACE/$BUILD_ROOT；
+#          与 .41 has_artifact 的 current/.next/BUILD_ID、current/dist/index.html 对齐；precheck 解到 $GITHUB_WORKSPACE/$BUILD_ROOT；
 #          /tmp 包名加 PROJ；同 PROJ 多分支以 flock 串行（只锁槽、不锁目录）
-#   v1.3.0 构建改到共享构建机（rsync → heavy-build 双槽 → 远程打包拉回）；退出码 75 重试 2 次/120s；
+#   v1.3.0 构建改到 .76 共享构建机（rsync → heavy-build 双槽 → 远程打包拉回）；退出码 75 重试 2 次/120s；
 #          precheck 不再全量装依赖（vite 用内置静态服务器；next 只装 --prod）
-#   v1.2.0 MinIO 三桶分离（build-cache/precheck/test-shots），与内部 stagingctl 对齐；新增 BUILD_CMD
+#   v1.2.0 MinIO 三桶分离（build-cache/precheck/test-shots），与 .41 stagingctl 对齐；新增 BUILD_CMD
 #   v1.1.0 移除 NODE_VERSION 参数
 # 用法: 复制到目标仓库 .github/workflows/build-precheck.yml，组内 uses: ./.github/workflows/build-precheck.yml（版本由平台同步，见 README §1）
 name: build-precheck
 
 env:
-  # 三个桶固定，必须与内部 stagingctl 的读取路径一致
+  # 三个桶固定，必须与 .41 stagingctl 的读取路径一致
   BUILD_BUCKET: build-cache
   PRECHECK_BUCKET: precheck
   # 共享构建机目录（方案 B：runner 只做调度，不编译）；主机由 inputs.BUILD_HOST 决定
@@ -61,7 +64,7 @@ on:
         type: string
         default: pnpm build
       ARTIFACT_DIR:
-        description: 构建产物目录（**相对 BUILD_ROOT**）；留空 next=.next、vite=dist。必须落在 .next 或 dist，否则平台判无产物
+        description: 构建产物目录（**相对 BUILD_ROOT**）；留空 next=.next、vite=dist。必须落在 .next 或 dist，否则 .41 判无产物
         required: false
         type: string
         default: ""
@@ -86,7 +89,7 @@ on:
         type: string
         default: ""
       RUNNER_LABELS:
-        description: runner 标签 JSON 数组（调度用）
+        description: runner 标签 JSON 数组（调度用，构建机为 .76/.114）
         required: false
         type: string
         default: '["self-hosted","linux","x64"]'
@@ -168,7 +171,7 @@ jobs:
           art="${ARTIFACT_DIR:-$def}"
           case "$art" in
             .next|dist) ;;
-            *) echo "::warning::ARTIFACT_DIR=${art} 不是 .next/dist，平台 has_artifact 会判「无产物」" ;;
+            *) echo "::warning::ARTIFACT_DIR=${art} 不是 .next/dist，.41 has_artifact 会判「无产物」" ;;
           esac
           br="$BUILD_ROOT"; [ "$br" = "." ] && br=""
           remote_art="${br:+$br/}${art}"
@@ -185,8 +188,35 @@ jobs:
           printf 'PROJ=%s FRAMEWORK=%s BUILD_ROOT=%s ARTIFACT_DIR=%s -> remote=%s\n' \
             "$PROJ" "$FRAMEWORK" "$BUILD_ROOT" "$art" "$remote_art"
 
+      # 产物缓存命中检查（P0）：同 sha 已有产物则跳过 rsync+构建，直接复用 MinIO 上的 fe-<sha12>.tgz
+      - name: 查产物缓存（MinIO build-cache，命中则跳过构建）
+        id: cache
+        shell: bash
+        env:
+          PROJ: ${{ inputs.PROJ }}
+          MINIO_HOST: ${{ secrets.MINIO_HOST }}
+          CI_MINIO_AK: ${{ secrets.CI_MINIO_AK }}
+          CI_MINIO_SK: ${{ secrets.CI_MINIO_SK }}
+        run: |
+          set -euo pipefail
+          sha12="${{ steps.p.outputs.sha12 }}"
+          tgz="build-cache/${PROJ}/fe-${sha12}.tgz"
+          mkdir -p "build-cache/${PROJ}"
+          CFG="$RUNNER_TEMP/mc"; mkdir -p "$CFG"
+          if mc --config-dir "$CFG" alias set ci "http://${MINIO_HOST}" "$CI_MINIO_AK" "$CI_MINIO_SK" >/dev/null 2>&1 \
+             && timeout 300 mc --config-dir "$CFG" cp "ci/${BUILD_BUCKET}/${PROJ}/fe-${sha12}.tgz" "$tgz" 2>/dev/null \
+             && tar -tzf "$tgz" >/dev/null 2>&1; then
+            echo "产物缓存命中：$(stat -c%s "$tgz") 字节，跳过远程构建"
+            echo "hit=1" >> "$GITHUB_OUTPUT"
+          else
+            rm -f "$tgz"
+            echo "产物缓存未命中，执行远程构建"
+            echo "hit=0" >> "$GITHUB_OUTPUT"
+          fi
+
       # b+c+d. 远程构建会话（同 PROJ 串行由 job 级 concurrency 保证，跨 runner 生效）
       - name: 远程构建会话（rsync → heavy-build → 打包拉回）
+        if: steps.cache.outputs.hit != '1'
         shell: bash
         env:
           PROJ: ${{ inputs.PROJ }}
@@ -209,7 +239,7 @@ jobs:
           # c. 远程构建（heavy-build 双槽；退出码 75 = 可重试）
           remote_build() {
             ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" \
-              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc 'CI_TEMPLATE_VERSION=v1.3.7 ${BUILD_CMD}'"
+              "cd ${BUILD_DIR}/${PROJ} && heavy-build bash -lc 'CI_TEMPLATE_VERSION=v1.3.8 ${BUILD_CMD}'"
           }
           attempt=0
           max_retry=2
@@ -237,12 +267,13 @@ jobs:
             "${BUILD_HOST}:/tmp/fe-${PROJ}-${sha12}.tgz" "build-cache/${PROJ}/fe-${sha12}.tgz"
           ssh -i ~/.ssh/ci-build -o BatchMode=yes "$BUILD_HOST" "rm -f /tmp/fe-${PROJ}-${sha12}.tgz"
           ls -l "build-cache/${PROJ}/fe-${sha12}.tgz"
-          echo "tgz 首层（平台期望 .next/ 或 dist/）:"
+          echo "tgz 首层（.41 期望 .next/ 或 dist/）:"
           # sed 读完整个流，避免 pipefail 下 tar 收到 SIGPIPE 报 rc=141
           tar -tzf "build-cache/${PROJ}/fe-${sha12}.tgz" | sed -n '1,5p'
 
       # e. 上传 MinIO（凭证只在 runner；mc 必须分参，且用独立 config-dir）
       - name: 上传制品到 MinIO（CI 账号 → bucket build-cache）
+        if: steps.cache.outputs.hit != '1'
         shell: bash
         env:
           PROJ: ${{ inputs.PROJ }}
@@ -256,7 +287,7 @@ jobs:
           # 分参形式：URL 内嵌凭据（http://AK:SK@host）mc 不解析，会 12s 无返回并写不进别名
           mc --config-dir "$CFG" alias set ci "http://${MINIO_HOST}" "$CI_MINIO_AK" "$CI_MINIO_SK"
           mc --config-dir "$CFG" mb -p "ci/${BUILD_BUCKET}" >/dev/null 2>&1 || true
-          # 键规则与内部 stagingctl 一致：<PROJ>/fe-<sha12>.tgz
+          # 键规则与 .41 stagingctl 一致：<PROJ>/fe-<sha12>.tgz
           mc --config-dir "$CFG" cp "build-cache/${PROJ}/fe-${sha12}.tgz" "ci/${BUILD_BUCKET}/${PROJ}/fe-${sha12}.tgz"
           mc --config-dir "$CFG" stat "ci/${BUILD_BUCKET}/${PROJ}/fe-${sha12}.tgz" | sed -n '1,6p'
 
